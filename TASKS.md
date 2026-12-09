@@ -7,7 +7,7 @@
 ---
 
 ## Phase 0 — Project Scaffold & Verification Gate
-- [ ] **T01** Project scaffold: `pyproject.toml`, `.env.example`, `.gitignore`, empty package `__init__.py` files per `AGENTS.md` layout, and `scripts/verify.py` — spec §1, §12.1.
+- [x] **T01** Project scaffold: `pyproject.toml`, `.env.example`, `.gitignore`, empty package `__init__.py` files per `AGENTS.md` layout, and `scripts/verify.py` — spec §1, §12.1.
   * **AC:** `uv sync --extra dev` succeeds; `python scripts/verify.py` runs all invariant scans, `ruff`, and `pytest` cleanly and exits `0`.
 
 ---
