@@ -17,7 +17,7 @@
   * **AC:** `python scripts/verify.py` passes migration numbering and RLS checks.
 - [x] **T03** `supabase/migrations/0003_portfolio_and_market.sql` + `0004_alerts_and_chat.sql` — spec §2.
   * **AC:** `python scripts/verify.py` passes migration numbering and RLS checks.
-- [ ] **T04** `supabase/migrations/0005_rls_policies.sql` + `scripts/rls_test.sql` — spec §3.
+- [x] **T04** `supabase/migrations/0005_rls_policies.sql` + `scripts/rls_test.sql` — spec §3.
   * **AC:** `python scripts/verify.py` passes.
 - [ ] **T05** **⚠ MANUAL CHECKPOINT (Hosted Supabase):** Run `0001`–`0005` in order inside the hosted Supabase Dashboard → SQL Editor, then run `scripts/rls_test.sql`. Confirm `anon` and `authenticated` roles return `0` rows on all 7 tables and teardown succeeds. **DO NOT PROCEED UNTIL THIS PASSES.**
 
