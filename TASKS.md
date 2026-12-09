@@ -15,7 +15,7 @@
 ## Phase 1 — Database Schema & Security (Hosted Supabase)
 - [x] **T02** `supabase/migrations/0001_extensions.sql` + `0002_users_and_credentials.sql` — spec §2.
   * **AC:** `python scripts/verify.py` passes migration numbering and RLS checks.
-- [ ] **T03** `supabase/migrations/0003_portfolio_and_market.sql` + `0004_alerts_and_chat.sql` — spec §2.
+- [x] **T03** `supabase/migrations/0003_portfolio_and_market.sql` + `0004_alerts_and_chat.sql` — spec §2.
   * **AC:** `python scripts/verify.py` passes migration numbering and RLS checks.
 - [ ] **T04** `supabase/migrations/0005_rls_policies.sql` + `scripts/rls_test.sql` — spec §3.
   * **AC:** `python scripts/verify.py` passes.
