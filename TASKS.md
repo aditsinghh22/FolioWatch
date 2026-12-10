@@ -45,7 +45,7 @@
 
 ## Phase 4 — Deterministic Watchdog (Zero LLM)
 
-- [ ] **T10** `app/watchdog/rules.py` + `app/watchdog/runner.py` + `tests/test_watchdog_rules.py` — spec §8.
+- [x] **T10** `app/watchdog/rules.py` + `app/watchdog/runner.py` + `tests/test_watchdog_rules.py` — spec §8.
     - **AC:** All 4 rules (`intraday_pct`, `rapid_move`, `inr_impact`, `volume_spike`), `< ₹1,000` dust guard, deterministic `dedupe_key`, cooldown suppression, and tier escalation (`-3%` → `-5%`) pass unit tests; `verify.py` confirms zero `google.genai`/`app.analyst` imports in `app/watchdog/`.
 
 ---
