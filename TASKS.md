@@ -38,7 +38,7 @@
 
 - [x] **T08** `app/broker/zerodha.py` + `app/routes/sync.py` + `tests/test_zerodha_sync.py` — spec §6.
     - **AC:** Holdings + CNC delivery positions merge correctly, F&O/MIS ignored, expired OAuth state returns `403`, zero forbidden Kite execution methods exist; `verify.py` exits `0`.
-- [ ] **T09** `app/market/base.py` + `app/market/yfinance_provider.py` + unit tests (mocked `yfinance`) — spec §7.
+- [x] **T09** `app/market/base.py` + `app/market/yfinance_provider.py` + unit tests (mocked `yfinance`) — spec §7.
     - **AC:** Translates NSE symbols to `.NS`, computes `day_change_pct` and `avg_volume_20d`, fetches Nifty 50 / VIX / sector indices, and skips bad/NaN tickers without crashing; `verify.py` exits `0`.
 
 ---
