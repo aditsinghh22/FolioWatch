@@ -29,7 +29,7 @@
 
 - [x] **T06** `app/config.py`, `app/crypto.py`, `app/time_utils.py` + `tests/test_crypto.py`, `tests/test_time_utils.py` — spec §4.
     - **AC:** Fernet round-trip & invalid-token tests pass; IST market hours (`09:14`, `09:15`, `15:30`, `15:31`), weekends, NSE holidays, and `next_zerodha_expiry_utc` tests pass; `verify.py` exits `0`.
-- [ ] **T07** `app/db/client.py`, `app/db/models.py`, `app/db/repository.py` + unit tests with mocked Supabase client — spec §5.
+- [x] **T07** `app/db/client.py`, `app/db/models.py`, `app/db/repository.py` + unit tests with mocked Supabase client — spec §5.
     - **AC:** Only `app/db/client.py` imports `supabase`; `apply_manual_trade` weighted-average math (buy + partial sell + full exit) is unit-tested; `verify.py` exits `0`.
 
 ---
