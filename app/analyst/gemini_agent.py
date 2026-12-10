@@ -6,7 +6,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 from google import genai
 from google.genai import types
@@ -64,8 +64,79 @@ def _normalize_symbol(symbol: str | None) -> str | None:
     return cleaned or None
 
 
+def _dedupe_models(models: list[str]) -> list[str]:
+    """Preserve order while removing blank or duplicate model names."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for model in models:
+        cleaned = model.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            ordered.append(cleaned)
+    return ordered
+
+
+def _is_fallbackable_error(exc: Exception) -> bool:
+    """Return True for rate-limit, quota exhaustion, or transient server unavailability."""
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if code in (429, 503):
+        return True
+
+    status = str(getattr(exc, "status", "") or "").upper()
+    if "RESOURCE_EXHAUSTED" in status or "UNAVAILABLE" in status:
+        return True
+
+    msg = str(exc).upper()
+    return any(
+        token in msg for token in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")
+    )
+
+
+def _is_grounding_rejected_error(exc: Exception) -> bool:
+    """Return True if the API rejected the google_search grounding tool."""
+    if _is_fallbackable_error(exc):
+        return False
+
+    msg = str(exc).lower()
+    if any(
+        token in msg
+        for token in (
+            "google_search",
+            "grounding",
+            "search_retrieval",
+            "search tool",
+            "tools are not supported",
+            "tool is not supported",
+        )
+    ):
+        return True
+
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    return code in (400, 403) and ("tool" in msg or "search" in msg)
+
+
+def _build_generate_config(
+    *,
+    system_prompt: str,
+    enable_search: bool,
+    response_mime_type: str | None = None,
+    response_schema: Any = None,
+) -> types.GenerateContentConfig:
+    """Build GenerateContentConfig without sampling params (safe for gemini-4-hydrogen)."""
+    # Intentionally omit temperature / top_p / top_k: gemini-4-hydrogen ignores sampling
+    # parameters and runs with its default high thinking configuration.
+    kwargs: dict[str, Any] = {"system_instruction": system_prompt}
+    if enable_search:
+        kwargs["tools"] = [types.Tool(google_search=types.GoogleSearch())]
+    if response_mime_type is not None:
+        kwargs["response_mime_type"] = response_mime_type
+    if response_schema is not None:
+        kwargs["response_schema"] = response_schema
+    return types.GenerateContentConfig(**kwargs)
+
+
 class GeminiAnalyst:
-    """Async Gemini Flash/Pro analyst with Google Search grounding and structured chat routing."""
+    """Async Gemini analyst with model routing, fallback chain, and Search grounding."""
 
     def __init__(
         self,
@@ -84,26 +155,106 @@ class GeminiAnalyst:
             self._client = genai.Client(api_key=self._settings.GEMINI_API_KEY)
         return self._client
 
+    def _daily_model_chain(self) -> list[str]:
+        return _dedupe_models(
+            [self._settings.GEMINI_DAILY_MODEL, self._settings.GEMINI_FALLBACK_MODEL]
+        )
+
+    def _weekly_model_chain(self) -> list[str]:
+        return _dedupe_models(
+            [
+                self._settings.GEMINI_WEEKLY_MODEL,
+                self._settings.GEMINI_DAILY_MODEL,
+                self._settings.GEMINI_FALLBACK_MODEL,
+            ]
+        )
+
+    def _intent_model_chain(self) -> list[str]:
+        return _dedupe_models(
+            [self._settings.GEMINI_INTENT_MODEL, self._settings.GEMINI_FALLBACK_MODEL]
+        )
+
+    async def _call_with_fallback(
+        self,
+        *,
+        models: list[str],
+        system_prompt: str,
+        user_prompt: str,
+        allow_search: bool,
+        response_mime_type: str | None = None,
+        response_schema: Any = None,
+    ) -> tuple[str, Any]:
+        """Call Gemini across `models`, handling grounding rejection and quota fallback."""
+        client = self._get_client()
+        for idx, model in enumerate(models):
+            use_search = allow_search and self._settings.GEMINI_ENABLE_SEARCH_GROUNDING
+            config = _build_generate_config(
+                system_prompt=system_prompt,
+                enable_search=use_search,
+                response_mime_type=response_mime_type,
+                response_schema=response_schema,
+            )
+            try:
+                response = await client.aio.models.generate_content(
+                    model=model,
+                    contents=user_prompt,
+                    config=config,
+                )
+                return model, response
+            except Exception as exc:
+                if use_search and _is_grounding_rejected_error(exc):
+                    logger.warning(
+                        "Google Search grounding rejected for model %s (%s); "
+                        "retrying once without google_search tool",
+                        model,
+                        exc,
+                    )
+                    retry_config = _build_generate_config(
+                        system_prompt=system_prompt,
+                        enable_search=False,
+                        response_mime_type=response_mime_type,
+                        response_schema=response_schema,
+                    )
+                    try:
+                        response = await client.aio.models.generate_content(
+                            model=model,
+                            contents=user_prompt,
+                            config=retry_config,
+                        )
+                        return model, response
+                    except Exception as retry_exc:
+                        exc = retry_exc
+
+                if _is_fallbackable_error(exc) and idx + 1 < len(models):
+                    next_model = models[idx + 1]
+                    logger.warning(
+                        "Gemini model %s failed (%s); falling back to %s",
+                        model,
+                        exc,
+                        next_model,
+                    )
+                    continue
+                raise
+
+        raise RuntimeError("No Gemini models configured in fallback chain")
+
     async def _generate_grounded(
         self,
         *,
-        model: str,
+        models: list[str],
         system_prompt: str,
         user_prompt: str,
     ) -> str:
-        """Invoke Gemini with Google Search grounding enabled and return stripped text."""
-        config = types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            tools=[types.Tool(google_search=types.GoogleSearch())],
-        )
-        response = await self._get_client().aio.models.generate_content(
-            model=model,
-            contents=user_prompt,
-            config=config,
+        """Invoke Gemini with optional Google Search grounding and fallback chain."""
+        used_model, response = await self._call_with_fallback(
+            models=models,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            allow_search=True,
         )
         text = (response.text or "").strip()
         if not text:
-            raise ValueError(f"Gemini model '{model}' returned an empty response")
+            raise ValueError(f"Gemini model '{used_model}' returned an empty response")
         return text
 
     async def generate_anomaly_alert(
@@ -112,14 +263,14 @@ class GeminiAnalyst:
         trigger: AnomalyTrigger,
         market_context: MarketContext | None = None,
     ) -> str:
-        """Generate a concise WhatsApp intraday anomaly alert using Gemini Flash + Search."""
+        """Generate a concise WhatsApp intraday anomaly alert with daily model + fallback."""
         system_prompt, user_prompt = build_anomaly_alert_prompts(
             user=user,
             trigger=trigger,
             market_context=market_context,
         )
         return await self._generate_grounded(
-            model=self._settings.GEMINI_FLASH_MODEL,
+            models=self._daily_model_chain(),
             system_prompt=system_prompt,
             user_prompt=user_prompt,
         )
@@ -131,7 +282,7 @@ class GeminiAnalyst:
         quotes: dict[str, Quote] | None = None,
         market_context: MarketContext | None = None,
     ) -> str:
-        """Generate the 08:45 IST pre-market brief using Gemini Flash + Search."""
+        """Generate the 08:45 IST pre-market brief with daily model + fallback."""
         system_prompt, user_prompt = build_pre_market_prompts(
             user=user,
             holdings=holdings,
@@ -139,7 +290,7 @@ class GeminiAnalyst:
             market_context=market_context,
         )
         return await self._generate_grounded(
-            model=self._settings.GEMINI_FLASH_MODEL,
+            models=self._daily_model_chain(),
             system_prompt=system_prompt,
             user_prompt=user_prompt,
         )
@@ -151,7 +302,7 @@ class GeminiAnalyst:
         quotes: dict[str, Quote] | None = None,
         market_context: MarketContext | None = None,
     ) -> str:
-        """Generate the 16:00 IST post-market closing wrap using Gemini Flash + Search."""
+        """Generate the 16:00 IST post-market closing wrap with daily model + fallback."""
         system_prompt, user_prompt = build_post_market_prompts(
             user=user,
             holdings=holdings,
@@ -159,7 +310,7 @@ class GeminiAnalyst:
             market_context=market_context,
         )
         return await self._generate_grounded(
-            model=self._settings.GEMINI_FLASH_MODEL,
+            models=self._daily_model_chain(),
             system_prompt=system_prompt,
             user_prompt=user_prompt,
         )
@@ -171,7 +322,7 @@ class GeminiAnalyst:
         quotes: dict[str, Quote] | None = None,
         market_context: MarketContext | None = None,
     ) -> str:
-        """Generate the Sunday 18:00 IST weekly review using Gemini Pro + Search."""
+        """Generate the Sunday 18:00 IST weekly review with weekly model + fallback chain."""
         system_prompt, user_prompt = build_weekly_review_prompts(
             user=user,
             holdings=holdings,
@@ -179,7 +330,7 @@ class GeminiAnalyst:
             market_context=market_context,
         )
         return await self._generate_grounded(
-            model=self._settings.GEMINI_PRO_MODEL,
+            models=self._weekly_model_chain(),
             system_prompt=system_prompt,
             user_prompt=user_prompt,
         )
@@ -192,7 +343,7 @@ class GeminiAnalyst:
         quotes: dict[str, Quote] | None = None,
         chat_history: list[ChatMessage] | None = None,
     ) -> str:
-        """Answer a 2-way WhatsApp portfolio/market question using Gemini Flash + Search."""
+        """Answer a 2-way WhatsApp portfolio/market question with daily model + fallback."""
         system_prompt, user_prompt = build_chat_question_prompts(
             user=user,
             question=question,
@@ -201,7 +352,7 @@ class GeminiAnalyst:
             chat_history=(chat_history or [])[-6:],
         )
         return await self._generate_grounded(
-            model=self._settings.GEMINI_FLASH_MODEL,
+            models=self._daily_model_chain(),
             system_prompt=system_prompt,
             user_prompt=user_prompt,
         )
@@ -212,15 +363,13 @@ class GeminiAnalyst:
             return InboundIntent(intent="sync")
 
         system_prompt, user_prompt = build_intent_classifier_prompts(text)
-        config = types.GenerateContentConfig(
-            system_instruction=system_prompt,
+        _, response = await self._call_with_fallback(
+            models=self._intent_model_chain(),
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            allow_search=False,
             response_mime_type="application/json",
             response_schema=InboundIntent,
-        )
-        response = await self._get_client().aio.models.generate_content(
-            model=self._settings.GEMINI_FLASH_MODEL,
-            contents=user_prompt,
-            config=config,
         )
 
         parsed = getattr(response, "parsed", None)

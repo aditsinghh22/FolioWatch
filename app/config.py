@@ -38,8 +38,11 @@ class Settings(BaseSettings):
 
     # Google Gemini
     GEMINI_API_KEY: str = ""
-    GEMINI_FLASH_MODEL: str = "gemini-2.5-flash"
-    GEMINI_PRO_MODEL: str = "gemini-2.5-pro"
+    GEMINI_WEEKLY_MODEL: str = "gemini-4-hydrogen"
+    GEMINI_DAILY_MODEL: str = "gemini-3.8-flash"
+    GEMINI_FALLBACK_MODEL: str = "gemini-3.5-flash-lite"
+    GEMINI_INTENT_MODEL: str = "gemini-3.5-flash-lite"
+    GEMINI_ENABLE_SEARCH_GROUNDING: bool = True
 
     # Meta WhatsApp Cloud API
     WHATSAPP_API_VERSION: str = "v21.0"

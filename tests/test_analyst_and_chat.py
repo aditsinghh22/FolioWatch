@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from google.genai import errors as genai_errors
 from google.genai import types
 
 from app.analyst.gemini_agent import GeminiAnalyst, InboundIntent
@@ -96,12 +98,15 @@ def _make_mock_client(response_text: str, parsed: object | None = None) -> Magic
     return client
 
 
-def _test_settings() -> Settings:
+def _test_settings(*, enable_search_grounding: bool = True) -> Settings:
     return Settings(
         BASE_URL="https://foliowatch.example.com",
         GEMINI_API_KEY="dummy-test-key",
-        GEMINI_FLASH_MODEL="gemini-2.5-flash",
-        GEMINI_PRO_MODEL="gemini-2.5-pro",
+        GEMINI_WEEKLY_MODEL="gemini-4-hydrogen",
+        GEMINI_DAILY_MODEL="gemini-3.8-flash",
+        GEMINI_FALLBACK_MODEL="gemini-3.5-flash-lite",
+        GEMINI_INTENT_MODEL="gemini-3.5-flash-lite",
+        GEMINI_ENABLE_SEARCH_GROUNDING=enable_search_grounding,
     )
 
 
@@ -168,7 +173,7 @@ class TestPromptSelectionAndGuardrails:
 
 class TestModelRoutingAndGrounding:
     @pytest.mark.asyncio
-    async def test_flash_routing_with_google_search_grounding(self) -> None:
+    async def test_daily_routing_to_3_8_flash_with_google_search_grounding(self) -> None:
         user = _make_user()
         holdings = [_make_holding(user)]
         quotes = {"TCS": _make_quote()}
@@ -187,11 +192,11 @@ class TestModelRoutingAndGrounding:
         assert client.aio.models.generate_content.await_count == 4
 
         for call in client.aio.models.generate_content.await_args_list:
-            assert call.kwargs["model"] == "gemini-2.5-flash"
+            assert call.kwargs["model"] == "gemini-3.8-flash"
             _assert_google_search_enabled(call.kwargs["config"])
 
     @pytest.mark.asyncio
-    async def test_weekly_review_routes_to_pro_with_grounding(self) -> None:
+    async def test_weekly_review_routes_to_4_hydrogen_without_sampling_params(self) -> None:
         user = _make_user()
         holdings = [_make_holding(user)]
         quotes = {"TCS": _make_quote()}
@@ -203,8 +208,155 @@ class TestModelRoutingAndGrounding:
 
         assert "Weekly Review" in review
         call = client.aio.models.generate_content.await_args
-        assert call.kwargs["model"] == "gemini-2.5-pro"
-        _assert_google_search_enabled(call.kwargs["config"])
+        assert call.kwargs["model"] == "gemini-4-hydrogen"
+        cfg = call.kwargs["config"]
+        _assert_google_search_enabled(cfg)
+        assert cfg.temperature is None
+        assert cfg.top_p is None
+        assert cfg.top_k is None
+
+    @pytest.mark.asyncio
+    async def test_daily_fallback_to_3_5_flash_lite_on_429_resource_exhausted(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        user = _make_user()
+        trigger = _make_trigger(user)
+        ctx = _make_market_context()
+
+        quota_exc = genai_errors.ClientError(
+            429,
+            {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}},
+        )
+        client = MagicMock()
+        client.aio = MagicMock()
+        client.aio.models = MagicMock()
+        client.aio.models.generate_content = AsyncMock(
+            side_effect=[
+                quota_exc,
+                SimpleNamespace(text="*TCS Alert* • Fallback response.", parsed=None),
+            ]
+        )
+        analyst = GeminiAnalyst(client=client, settings=_test_settings())
+
+        with caplog.at_level(logging.WARNING):
+            result = await analyst.generate_anomaly_alert(user, trigger, ctx)
+
+        assert result == "*TCS Alert* • Fallback response."
+        calls = client.aio.models.generate_content.await_args_list
+        assert [c.kwargs["model"] for c in calls] == [
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+        ]
+        assert "gemini-3.5-flash-lite" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_weekly_fallback_chain_4_hydrogen_to_3_8_flash_to_3_5_flash_lite(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        user = _make_user()
+        holdings = [_make_holding(user)]
+        quotes = {"TCS": _make_quote()}
+        ctx = _make_market_context()
+
+        err_429 = genai_errors.ClientError(
+            429,
+            {"error": {"code": 429, "message": "Rate limited", "status": "RESOURCE_EXHAUSTED"}},
+        )
+        err_503 = genai_errors.ServerError(
+            503,
+            {"error": {"code": 503, "message": "Model overloaded", "status": "UNAVAILABLE"}},
+        )
+        client = MagicMock()
+        client.aio = MagicMock()
+        client.aio.models = MagicMock()
+        client.aio.models.generate_content = AsyncMock(
+            side_effect=[
+                err_429,
+                err_503,
+                SimpleNamespace(text="*Weekly Review* • Served by lite.", parsed=None),
+            ]
+        )
+        analyst = GeminiAnalyst(client=client, settings=_test_settings())
+
+        with caplog.at_level(logging.WARNING):
+            review = await analyst.generate_weekly_review(user, holdings, quotes, ctx)
+
+        assert review == "*Weekly Review* • Served by lite."
+        calls = client.aio.models.generate_content.await_args_list
+        assert [c.kwargs["model"] for c in calls] == [
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+        ]
+        assert "gemini-3.8-flash" in caplog.text
+        assert "gemini-3.5-flash-lite" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_grounding_rejected_retries_same_model_without_google_search(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        user = _make_user()
+        trigger = _make_trigger(user)
+        ctx = _make_market_context()
+
+        grounding_err = genai_errors.ClientError(
+            400,
+            {
+                "error": {
+                    "code": 400,
+                    "message": "google_search tool is not supported on Free Tier",
+                    "status": "INVALID_ARGUMENT",
+                }
+            },
+        )
+        client = MagicMock()
+        client.aio = MagicMock()
+        client.aio.models = MagicMock()
+        client.aio.models.generate_content = AsyncMock(
+            side_effect=[
+                grounding_err,
+                SimpleNamespace(text="*TCS Alert* • Retried without search.", parsed=None),
+            ]
+        )
+        analyst = GeminiAnalyst(
+            client=client,
+            settings=_test_settings(enable_search_grounding=True),
+        )
+
+        with caplog.at_level(logging.WARNING):
+            result = await analyst.generate_anomaly_alert(user, trigger, ctx)
+
+        assert result == "*TCS Alert* • Retried without search."
+        calls = client.aio.models.generate_content.await_args_list
+        assert [c.kwargs["model"] for c in calls] == [
+            "gemini-3.8-flash",
+            "gemini-3.8-flash",
+        ]
+        _assert_google_search_enabled(calls[0].kwargs["config"])
+        assert calls[1].kwargs["config"].tools is None
+        assert "retrying once without google_search" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_search_grounding_toggle_false_skips_google_search_tool(self) -> None:
+        user = _make_user()
+        holdings = [_make_holding(user)]
+        quotes = {"TCS": _make_quote()}
+        ctx = _make_market_context()
+        client = _make_mock_client("*Pre-Market Brief* • Flat cues.")
+        analyst = GeminiAnalyst(
+            client=client,
+            settings=_test_settings(enable_search_grounding=False),
+        )
+
+        brief = await analyst.generate_pre_market_brief(user, holdings, quotes, ctx)
+
+        assert "Pre-Market Brief" in brief
+        call = client.aio.models.generate_content.await_args
+        assert call.kwargs["model"] == "gemini-3.8-flash"
+        assert call.kwargs["config"].tools is None
 
 
 class TestInboundChatAndIntentParsing:
@@ -245,7 +397,7 @@ class TestInboundChatAndIntentParsing:
         )
 
         call = client.aio.models.generate_content.await_args
-        assert call.kwargs["model"] == "gemini-2.5-flash"
+        assert call.kwargs["model"] == "gemini-3.5-flash-lite"
         cfg = call.kwargs["config"]
         assert cfg.response_mime_type == "application/json"
         assert cfg.response_schema is InboundIntent
@@ -332,7 +484,7 @@ class TestInboundChatAndIntentParsing:
         market_provider.fetch_quotes.assert_awaited_once_with(["TCS"])
 
         qa_call = client.aio.models.generate_content.await_args_list[1]
-        assert qa_call.kwargs["model"] == "gemini-2.5-flash"
+        assert qa_call.kwargs["model"] == "gemini-3.8-flash"
         _assert_google_search_enabled(qa_call.kwargs["config"])
         assert "prev-5" in qa_call.kwargs["contents"]
         assert "ltp=₹3,800.00" in qa_call.kwargs["contents"]

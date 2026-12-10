@@ -109,8 +109,11 @@ SUPABASE_SERVICE_ROLE_KEY=
 
 # Google Gemini
 GEMINI_API_KEY=
-GEMINI_FLASH_MODEL=gemini-2.5-flash
-GEMINI_PRO_MODEL=gemini-2.5-pro
+GEMINI_WEEKLY_MODEL=gemini-4-hydrogen
+GEMINI_DAILY_MODEL=gemini-3.8-flash
+GEMINI_FALLBACK_MODEL=gemini-3.5-flash-lite
+GEMINI_INTENT_MODEL=gemini-3.5-flash-lite
+GEMINI_ENABLE_SEARCH_GROUNDING=true
 
 # Meta WhatsApp Cloud API
 WHATSAPP_API_VERSION=v21.0
@@ -489,15 +492,21 @@ For each candidate `AnomalyTrigger`:
 
 Files: `app/analyst/prompts.py`, `app/analyst/gemini_agent.py`.
 
-### 9.1 SDK & Model Routing
+### 9.1 SDK, Model Routing & Fallback Chain
 
 - Use `from google import genai` and `from google.genai import types`.
-- **Flash (`settings.GEMINI_FLASH_MODEL`)** with `tools=[types.Tool(google_search=types.GoogleSearch())]`:
+- **Daily Grounded (`settings.GEMINI_DAILY_MODEL`, default `gemini-3.8-flash`):**
     - `generate_anomaly_alert`, `generate_pre_market_brief`, `generate_post_market_wrap`, `answer_user_question`.
-- **Pro (`settings.GEMINI_PRO_MODEL`)** with Google Search grounding:
+    - Fallback chain on `429` / `RESOURCE_EXHAUSTED` / `503` / `UNAVAILABLE`: `[GEMINI_DAILY_MODEL, GEMINI_FALLBACK_MODEL]` (logs a warning with the model switched to).
+- **Weekly Deep Review (`settings.GEMINI_WEEKLY_MODEL`, default `gemini-4-hydrogen`):**
     - `generate_weekly_review`.
-- **Flash (Structured JSON, NO search tool):**
-    - `classify_inbound_message` using `response_mime_type="application/json"` and Pydantic schema `InboundIntent`.
+    - Fallback chain on `429` / `RESOURCE_EXHAUSTED` / `503` / `UNAVAILABLE`: `[GEMINI_WEEKLY_MODEL, GEMINI_DAILY_MODEL, GEMINI_FALLBACK_MODEL]`.
+    - Do not pass `temperature` / `top_p` / `top_k` when calling `gemini-4-hydrogen` (it ignores sampling params and uses default high thinking).
+- **Search Grounding Toggle (`settings.GEMINI_ENABLE_SEARCH_GROUNDING`, default `True`):**
+    - When `True`, grounded calls pass `tools=[types.Tool(google_search=types.GoogleSearch())]`. If the API rejects the `google_search` tool (e.g., Free Tier restriction), log a warning and retry the same model once without `google_search`.
+    - When `False`, skip `google_search` completely.
+- **Intent Classification (`settings.GEMINI_INTENT_MODEL`, default `gemini-3.5-flash-lite`, Structured JSON, NO search tool):**
+    - `classify_inbound_message` using `response_mime_type="application/json"` and Pydantic schema `InboundIntent` (so chat parsing does not consume the 20 RPD daily quota).
 
 ### 9.2 Prompt Guardrails (`app/analyst/prompts.py`)
 
