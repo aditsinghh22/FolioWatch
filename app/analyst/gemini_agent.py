@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Literal
@@ -24,6 +25,7 @@ from app.config import Settings, get_settings
 from app.db.models import AnomalyTrigger, ChatMessage, Holding, MarketContext, Quote, User
 from app.db.repository import PortfolioRepository
 from app.market.base import MarketDataProvider
+from app.market.news_provider import GoogleNewsRSSProvider, NewsHeadline, NewsProvider
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +117,20 @@ def _is_grounding_rejected_error(exc: Exception) -> bool:
     return code in (400, 403) and ("tool" in msg or "search" in msg)
 
 
+def _dedupe_headlines(headlines: list[NewsHeadline], *, limit: int = 8) -> list[NewsHeadline]:
+    """Preserve order while removing duplicate news headlines by normalized title."""
+    seen: set[str] = set()
+    unique: list[NewsHeadline] = []
+    for item in headlines:
+        key = item.title.strip().lower()
+        if key and key not in seen:
+            seen.add(key)
+            unique.append(item)
+            if len(unique) >= limit:
+                break
+    return unique
+
+
 def _build_generate_config(
     *,
     system_prompt: str,
@@ -143,9 +159,11 @@ class GeminiAnalyst:
         *,
         client: genai.Client | None = None,
         settings: Settings | None = None,
+        news_provider: NewsProvider | None = None,
     ) -> None:
         self._settings = settings or get_settings()
         self._client = client
+        self._news_provider: NewsProvider = news_provider or GoogleNewsRSSProvider()
 
     def _get_client(self) -> genai.Client:
         """Return the configured Gemini client, initializing it lazily on first LLM call."""
@@ -174,6 +192,83 @@ class GeminiAnalyst:
             [self._settings.GEMINI_INTENT_MODEL, self._settings.GEMINI_FALLBACK_MODEL]
         )
 
+    async def _safe_fetch_symbol_news(
+        self,
+        symbol: str,
+        *,
+        limit: int = 5,
+        days: int = 3,
+    ) -> list[NewsHeadline]:
+        try:
+            return await self._news_provider.fetch_symbol_news(symbol, limit=limit, days=days)
+        except Exception as exc:
+            logger.warning("Symbol news fetch failed for %s: %s", symbol, exc)
+            return []
+
+    async def _safe_fetch_market_news(
+        self,
+        *,
+        limit: int = 5,
+        days: int = 2,
+    ) -> list[NewsHeadline]:
+        try:
+            return await self._news_provider.fetch_market_news(limit=limit, days=days)
+        except Exception as exc:
+            logger.warning("Market news fetch failed: %s", exc)
+            return []
+
+    async def _fetch_brief_news(
+        self,
+        holdings: list[Holding],
+        *,
+        quotes: dict[str, Quote] | None = None,
+        days: int = 2,
+        prioritize_movers: bool = False,
+    ) -> list[NewsHeadline]:
+        quote_map = quotes or {}
+
+        def _sort_key(holding: Holding) -> float:
+            q = quote_map.get(holding.tradingsymbol)
+            if prioritize_movers and q is not None:
+                return abs(q.day_change_pct)
+            price = (
+                q.price
+                if q is not None
+                else float(holding.last_known_price or holding.average_price)
+            )
+            return float(holding.quantity) * price
+
+        top_symbols = [
+            h.tradingsymbol
+            for h in sorted(holdings, key=_sort_key, reverse=True)[:3]
+        ]
+        tasks = [self._safe_fetch_market_news(limit=4, days=days)]
+        tasks.extend(
+            self._safe_fetch_symbol_news(sym, limit=2, days=days) for sym in top_symbols
+        )
+        results = await asyncio.gather(*tasks)
+        merged = [item for batch in results for item in batch]
+        return _dedupe_headlines(merged, limit=8)
+
+    async def _fetch_question_news(
+        self,
+        question: str,
+        holdings: list[Holding],
+    ) -> list[NewsHeadline]:
+        upper_q = question.upper()
+        mentioned = [
+            h.tradingsymbol
+            for h in holdings
+            if h.tradingsymbol.upper() in upper_q
+        ][:2]
+        tasks = [self._safe_fetch_market_news(limit=4, days=2)]
+        tasks.extend(
+            self._safe_fetch_symbol_news(sym, limit=3, days=3) for sym in mentioned
+        )
+        results = await asyncio.gather(*tasks)
+        merged = [item for batch in results for item in batch]
+        return _dedupe_headlines(merged, limit=8)
+
     async def _call_with_fallback(
         self,
         *,
@@ -181,6 +276,7 @@ class GeminiAnalyst:
         system_prompt: str,
         user_prompt: str,
         allow_search: bool,
+        on_grounding_rejected: Callable[[], Awaitable[tuple[str, str]]] | None = None,
         response_mime_type: str | None = None,
         response_schema: Any = None,
     ) -> tuple[str, Any]:
@@ -209,8 +305,13 @@ class GeminiAnalyst:
                         model,
                         exc,
                     )
+                    retry_sys, retry_usr = (
+                        await on_grounding_rejected()
+                        if on_grounding_rejected is not None
+                        else (system_prompt, user_prompt)
+                    )
                     retry_config = _build_generate_config(
-                        system_prompt=system_prompt,
+                        system_prompt=retry_sys,
                         enable_search=False,
                         response_mime_type=response_mime_type,
                         response_schema=response_schema,
@@ -218,7 +319,7 @@ class GeminiAnalyst:
                     try:
                         response = await client.aio.models.generate_content(
                             model=model,
-                            contents=user_prompt,
+                            contents=retry_usr,
                             config=retry_config,
                         )
                         return model, response
@@ -242,16 +343,42 @@ class GeminiAnalyst:
         self,
         *,
         models: list[str],
-        system_prompt: str,
-        user_prompt: str,
+        prompt_builder: Callable[[list[NewsHeadline] | None], tuple[str, str]],
+        news_fetcher: Callable[[], Awaitable[list[NewsHeadline]]],
     ) -> str:
-        """Invoke Gemini with optional Google Search grounding and fallback chain."""
-        used_model, response = await self._call_with_fallback(
-            models=models,
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            allow_search=True,
-        )
+        """Invoke Gemini using native Google Search grounding or free RSS news fallback."""
+        cached_news: list[NewsHeadline] | None = None
+
+        async def _get_news() -> list[NewsHeadline]:
+            nonlocal cached_news
+            if cached_news is None:
+                cached_news = await news_fetcher()
+            return cached_news
+
+        if not self._settings.GEMINI_ENABLE_SEARCH_GROUNDING:
+            headlines = await _get_news()
+            system_prompt, user_prompt = prompt_builder(headlines)
+            used_model, response = await self._call_with_fallback(
+                models=models,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                allow_search=False,
+            )
+        else:
+            system_prompt, user_prompt = prompt_builder(None)
+
+            async def _rebuild_with_rss() -> tuple[str, str]:
+                headlines = await _get_news()
+                return prompt_builder(headlines)
+
+            used_model, response = await self._call_with_fallback(
+                models=models,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                allow_search=True,
+                on_grounding_rejected=_rebuild_with_rss,
+            )
+
         text = (response.text or "").strip()
         if not text:
             raise ValueError(f"Gemini model '{used_model}' returned an empty response")
@@ -264,15 +391,17 @@ class GeminiAnalyst:
         market_context: MarketContext | None = None,
     ) -> str:
         """Generate a concise WhatsApp intraday anomaly alert with daily model + fallback."""
-        system_prompt, user_prompt = build_anomaly_alert_prompts(
-            user=user,
-            trigger=trigger,
-            market_context=market_context,
-        )
         return await self._generate_grounded(
             models=self._daily_model_chain(),
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
+            prompt_builder=lambda news: build_anomaly_alert_prompts(
+                user=user,
+                trigger=trigger,
+                market_context=market_context,
+                news_headlines=news,
+            ),
+            news_fetcher=lambda: self._safe_fetch_symbol_news(
+                trigger.tradingsymbol, limit=5, days=3
+            ),
         )
 
     async def generate_pre_market_brief(
@@ -283,16 +412,18 @@ class GeminiAnalyst:
         market_context: MarketContext | None = None,
     ) -> str:
         """Generate the 08:45 IST pre-market brief with daily model + fallback."""
-        system_prompt, user_prompt = build_pre_market_prompts(
-            user=user,
-            holdings=holdings,
-            quotes=quotes,
-            market_context=market_context,
-        )
         return await self._generate_grounded(
             models=self._daily_model_chain(),
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
+            prompt_builder=lambda news: build_pre_market_prompts(
+                user=user,
+                holdings=holdings,
+                quotes=quotes,
+                market_context=market_context,
+                news_headlines=news,
+            ),
+            news_fetcher=lambda: self._fetch_brief_news(
+                holdings, quotes=quotes, days=2, prioritize_movers=False
+            ),
         )
 
     async def generate_post_market_wrap(
@@ -303,16 +434,18 @@ class GeminiAnalyst:
         market_context: MarketContext | None = None,
     ) -> str:
         """Generate the 16:00 IST post-market closing wrap with daily model + fallback."""
-        system_prompt, user_prompt = build_post_market_prompts(
-            user=user,
-            holdings=holdings,
-            quotes=quotes,
-            market_context=market_context,
-        )
         return await self._generate_grounded(
             models=self._daily_model_chain(),
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
+            prompt_builder=lambda news: build_post_market_prompts(
+                user=user,
+                holdings=holdings,
+                quotes=quotes,
+                market_context=market_context,
+                news_headlines=news,
+            ),
+            news_fetcher=lambda: self._fetch_brief_news(
+                holdings, quotes=quotes, days=2, prioritize_movers=True
+            ),
         )
 
     async def generate_weekly_review(
@@ -323,16 +456,18 @@ class GeminiAnalyst:
         market_context: MarketContext | None = None,
     ) -> str:
         """Generate the Sunday 18:00 IST weekly review with weekly model + fallback chain."""
-        system_prompt, user_prompt = build_weekly_review_prompts(
-            user=user,
-            holdings=holdings,
-            quotes=quotes,
-            market_context=market_context,
-        )
         return await self._generate_grounded(
             models=self._weekly_model_chain(),
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
+            prompt_builder=lambda news: build_weekly_review_prompts(
+                user=user,
+                holdings=holdings,
+                quotes=quotes,
+                market_context=market_context,
+                news_headlines=news,
+            ),
+            news_fetcher=lambda: self._fetch_brief_news(
+                holdings, quotes=quotes, days=7, prioritize_movers=False
+            ),
         )
 
     async def answer_user_question(
@@ -344,17 +479,17 @@ class GeminiAnalyst:
         chat_history: list[ChatMessage] | None = None,
     ) -> str:
         """Answer a 2-way WhatsApp portfolio/market question with daily model + fallback."""
-        system_prompt, user_prompt = build_chat_question_prompts(
-            user=user,
-            question=question,
-            holdings=holdings,
-            quotes=quotes,
-            chat_history=(chat_history or [])[-6:],
-        )
         return await self._generate_grounded(
             models=self._daily_model_chain(),
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
+            prompt_builder=lambda news: build_chat_question_prompts(
+                user=user,
+                question=question,
+                holdings=holdings,
+                quotes=quotes,
+                chat_history=(chat_history or [])[-6:],
+                news_headlines=news,
+            ),
+            news_fetcher=lambda: self._fetch_question_news(question, holdings),
         )
 
     async def classify_inbound_message(self, text: str) -> InboundIntent:

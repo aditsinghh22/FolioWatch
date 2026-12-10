@@ -7,6 +7,7 @@ from typing import Literal
 
 from app.db.models import AnomalyTrigger, ChatMessage, Holding, MarketContext, Quote, User
 from app.market.base import get_sector_for_symbol
+from app.market.news_provider import NewsHeadline
 from app.time_utils import now_ist
 
 Language = Literal["en", "hinglish"]
@@ -15,6 +16,7 @@ FALLBACK_NO_NEWS_TEXT = (
     "No specific company news or exchange filing found right now — "
     "move appears technical/sector-driven."
 )
+FALLBACK_PUBLIC_NEWS_TEXT = "No clear stock-specific catalyst found in public news"
 
 INTENT_CLASSIFIER_SYSTEM_PROMPT = (
     "You are an intent classifier for an Indian equity portfolio WhatsApp assistant.\n"
@@ -75,10 +77,23 @@ def _build_system_prompt(
     ]
     if include_uncertainty:
         guardrails.append(
-            "4. Honest Uncertainty: If Google Search finds no specific company news or exchange "
-            f'filing explaining the move, state explicitly: "{FALLBACK_NO_NEWS_TEXT}"'
+            "4. Honest Uncertainty: Rely on the Recent Public Headlines (India) provided in the "
+            "prompt (or live Google Search if enabled). If none explain the move, state "
+            f'explicitly: "{FALLBACK_PUBLIC_NEWS_TEXT}" (or "{FALLBACK_NO_NEWS_TEXT}").'
         )
     return "\n".join(guardrails)
+
+
+def format_news_headlines(news_headlines: list[NewsHeadline] | None) -> str:
+    """Format public Indian news headlines into a compact prompt section."""
+    if not news_headlines:
+        return ""
+    lines = ["Recent Public Headlines (India):"]
+    for item in news_headlines:
+        meta_parts = [p for p in (item.source, item.published_at) if p]
+        suffix = f" ({' | '.join(meta_parts)})" if meta_parts else ""
+        lines.append(f"• {item.title}{suffix}")
+    return "\n".join(lines)
 
 
 def format_market_context(market_context: MarketContext | None) -> str:
@@ -186,6 +201,7 @@ def build_anomaly_alert_prompts(
     user: User,
     trigger: AnomalyTrigger,
     market_context: MarketContext | None = None,
+    news_headlines: list[NewsHeadline] | None = None,
 ) -> tuple[str, str]:
     """Build (system_prompt, user_prompt) for an intraday anomaly alert (< 120 words)."""
     system_prompt = _build_system_prompt(
@@ -228,10 +244,14 @@ def build_anomaly_alert_prompts(
         lines.append(f"Nifty 50: {trigger.nifty50_pct:+.2f}%")
     if market_context is not None:
         lines.append(format_market_context(market_context))
+    news_block = format_news_headlines(news_headlines)
+    if news_block:
+        lines.append(news_block)
 
     lines.append(
         "Task: Summarize the move, exact ₹ portfolio impact, Nifty/sector comparison, and "
-        "verified news/filing cause (if found via Search) in WhatsApp bullets under 120 words."
+        "verified news/filing cause (if found in the provided headlines or Search) in WhatsApp "
+        "bullets under 120 words."
     )
     return system_prompt, "\n".join(lines)
 
@@ -241,29 +261,31 @@ def build_pre_market_prompts(
     holdings: list[Holding],
     quotes: dict[str, Quote] | None = None,
     market_context: MarketContext | None = None,
+    news_headlines: list[NewsHeadline] | None = None,
 ) -> tuple[str, str]:
     """Build (system_prompt, user_prompt) for the 08:45 IST pre-market brief (< 220 words)."""
     system_prompt = _build_system_prompt(
-        "You are FolioWatch preparing the 08:45 IST pre-market portfolio brief. Use Google "
-        "Search to check GIFT Nifty, overnight US/Asian market cues, and any pre-market news, "
-        "results, or NSE/BSE corporate filings affecting the user's holdings today.",
+        "You are FolioWatch preparing the 08:45 IST pre-market portfolio brief. Check global/"
+        "GIFT Nifty cues and any pre-market news, results, or NSE/BSE corporate filings affecting "
+        "the user's holdings today using the provided headlines or Google Search if enabled.",
         user.preferred_lang,
         max_words=220,
         include_uncertainty=True,
     )
-    user_prompt = "\n".join(
-        [
-            f"Investor: {user.display_name}",
-            f"IST Date: {now_ist().strftime('%A, %d %b %Y')}",
-            format_market_context(market_context),
-            format_holdings_summary(holdings, quotes),
-            (
-                "Task: Deliver a crisp pre-market watch-list brief covering global/GIFT Nifty "
-                "cues and any verified company news or scheduled events today for these holdings."
-            ),
-        ]
+    parts = [
+        f"Investor: {user.display_name}",
+        f"IST Date: {now_ist().strftime('%A, %d %b %Y')}",
+        format_market_context(market_context),
+        format_holdings_summary(holdings, quotes),
+    ]
+    news_block = format_news_headlines(news_headlines)
+    if news_block:
+        parts.append(news_block)
+    parts.append(
+        "Task: Deliver a crisp pre-market watch-list brief covering global/GIFT Nifty "
+        "cues and any verified company news or scheduled events today for these holdings."
     )
-    return system_prompt, user_prompt
+    return system_prompt, "\n".join(parts)
 
 
 def build_post_market_prompts(
@@ -271,29 +293,31 @@ def build_post_market_prompts(
     holdings: list[Holding],
     quotes: dict[str, Quote] | None = None,
     market_context: MarketContext | None = None,
+    news_headlines: list[NewsHeadline] | None = None,
 ) -> tuple[str, str]:
     """Build (system_prompt, user_prompt) for the 16:00 IST post-market wrap (< 220 words)."""
     system_prompt = _build_system_prompt(
-        "You are FolioWatch preparing the 16:00 IST post-market closing wrap. Use Google Search "
-        "to verify today's key Indian market drivers and news/filings behind the biggest gainers "
-        "and losers in the user's portfolio.",
+        "You are FolioWatch preparing the 16:00 IST post-market closing wrap. Verify today's "
+        "key Indian market drivers and news/filings behind the biggest gainers and losers in "
+        "the user's portfolio using the provided headlines or Google Search if enabled.",
         user.preferred_lang,
         max_words=220,
         include_uncertainty=True,
     )
-    user_prompt = "\n".join(
-        [
-            f"Investor: {user.display_name}",
-            f"IST Date: {now_ist().strftime('%A, %d %b %Y')}",
-            format_market_context(market_context),
-            format_holdings_summary(holdings, quotes),
-            (
-                "Task: Summarize today's portfolio closing ₹ P&L vs Nifty 50, highlight top "
-                "movers with their rupee impact, and explain verified reasons for key moves."
-            ),
-        ]
+    parts = [
+        f"Investor: {user.display_name}",
+        f"IST Date: {now_ist().strftime('%A, %d %b %Y')}",
+        format_market_context(market_context),
+        format_holdings_summary(holdings, quotes),
+    ]
+    news_block = format_news_headlines(news_headlines)
+    if news_block:
+        parts.append(news_block)
+    parts.append(
+        "Task: Summarize today's portfolio closing ₹ P&L vs Nifty 50, highlight top "
+        "movers with their rupee impact, and explain verified reasons for key moves."
     )
-    return system_prompt, user_prompt
+    return system_prompt, "\n".join(parts)
 
 
 def build_weekly_review_prompts(
@@ -301,31 +325,33 @@ def build_weekly_review_prompts(
     holdings: list[Holding],
     quotes: dict[str, Quote] | None = None,
     market_context: MarketContext | None = None,
+    news_headlines: list[NewsHeadline] | None = None,
 ) -> tuple[str, str]:
     """Build (system_prompt, user_prompt) for the Sunday 18:00 IST weekly review."""
     system_prompt = _build_system_prompt(
-        "You are FolioWatch preparing the Sunday weekly portfolio review. Use Google Search to "
-        "review major weekly developments, sector trends, and upcoming corporate events "
-        "(earnings, dividends, ex-dates, macro events) for the coming week.",
+        "You are FolioWatch preparing the Sunday weekly portfolio review. Review major weekly "
+        "developments, sector trends, and upcoming corporate events (earnings, dividends, "
+        "ex-dates, macro events) for the coming week using provided headlines or Google Search.",
         user.preferred_lang,
         max_words=320,
         include_uncertainty=True,
     )
-    user_prompt = "\n".join(
-        [
-            f"Investor: {user.display_name}",
-            f"IST Date: {now_ist().strftime('%A, %d %b %Y')}",
-            format_market_context(market_context),
-            _format_sector_breakdown(holdings, quotes),
-            format_holdings_summary(holdings, quotes),
-            (
-                "Task: Provide a structured weekly review covering portfolio & sector "
-                "concentration, key weekly stock/sector drivers, and factual upcoming events "
-                "next week."
-            ),
-        ]
+    parts = [
+        f"Investor: {user.display_name}",
+        f"IST Date: {now_ist().strftime('%A, %d %b %Y')}",
+        format_market_context(market_context),
+        _format_sector_breakdown(holdings, quotes),
+        format_holdings_summary(holdings, quotes),
+    ]
+    news_block = format_news_headlines(news_headlines)
+    if news_block:
+        parts.append(news_block)
+    parts.append(
+        "Task: Provide a structured weekly review covering portfolio & sector "
+        "concentration, key weekly stock/sector drivers, and factual upcoming events "
+        "next week."
     )
-    return system_prompt, user_prompt
+    return system_prompt, "\n".join(parts)
 
 
 def build_chat_question_prompts(
@@ -334,12 +360,13 @@ def build_chat_question_prompts(
     holdings: list[Holding],
     quotes: dict[str, Quote] | None = None,
     chat_history: list[ChatMessage] | None = None,
+    news_headlines: list[NewsHeadline] | None = None,
 ) -> tuple[str, str]:
     """Build (system_prompt, user_prompt) for 2-way WhatsApp portfolio Q&A."""
     system_prompt = _build_system_prompt(
         "You are FolioWatch answering an investor's question on WhatsApp about their portfolio "
-        "or Indian equities. Use the cached holdings/prices provided and Google Search for live "
-        "company news, filings, or market facts.",
+        "or Indian equities. Use the cached holdings/prices and Recent Public Headlines (India) "
+        "provided (or Google Search if enabled) for live company news, filings, or market facts.",
         user.preferred_lang,
         max_words=180,
         include_uncertainty=True,
@@ -355,16 +382,16 @@ def build_chat_question_prompts(
     else:
         history_block = "Recent Chat History: None"
 
-    user_prompt = "\n".join(
-        [
-            f"Investor: {user.display_name}",
-            f"IST Timestamp: {now_ist().strftime('%Y-%m-%d %H:%M IST')}",
-            format_holdings_summary(holdings, quotes),
-            history_block,
-            f"User Question: {question}",
-        ]
-    )
-    return system_prompt, user_prompt
+    parts = [
+        f"Investor: {user.display_name}",
+        f"IST Timestamp: {now_ist().strftime('%Y-%m-%d %H:%M IST')}",
+        format_holdings_summary(holdings, quotes),
+    ]
+    news_block = format_news_headlines(news_headlines)
+    if news_block:
+        parts.append(news_block)
+    parts.extend([history_block, f"User Question: {question}"])
+    return system_prompt, "\n".join(parts)
 
 
 def build_intent_classifier_prompts(text: str) -> tuple[str, str]:

@@ -23,6 +23,7 @@ from app.analyst.prompts import (
 )
 from app.config import Settings
 from app.db.models import AnomalyTrigger, ChatMessage, Holding, MarketContext, Quote, User
+from app.market.news_provider import NewsHeadline, NewsProvider
 
 
 def _make_user(*, preferred_lang: str = "en") -> User:
@@ -110,6 +111,29 @@ def _test_settings(*, enable_search_grounding: bool = True) -> Settings:
     )
 
 
+def _make_mock_news_provider() -> MagicMock:
+    provider = MagicMock(spec=NewsProvider)
+    provider.fetch_symbol_news = AsyncMock(
+        return_value=[
+            NewsHeadline(
+                title="TCS signs European banking IT contract",
+                source="Economic Times",
+                published_at="Thu, 10 Dec 2026 06:00:00 GMT",
+            )
+        ]
+    )
+    provider.fetch_market_news = AsyncMock(
+        return_value=[
+            NewsHeadline(
+                title="Nifty 50 trades steady ahead of RBI commentary",
+                source="Mint",
+                published_at="Thu, 10 Dec 2026 05:30:00 GMT",
+            )
+        ]
+    )
+    return provider
+
+
 def _assert_google_search_enabled(config: types.GenerateContentConfig) -> None:
     assert config.tools is not None
     assert len(config.tools) == 1
@@ -180,7 +204,12 @@ class TestModelRoutingAndGrounding:
         ctx = _make_market_context()
         trigger = _make_trigger(user)
         client = _make_mock_client("*TCS Alert* • Down 4.04% today.")
-        analyst = GeminiAnalyst(client=client, settings=_test_settings())
+        news_provider = _make_mock_news_provider()
+        analyst = GeminiAnalyst(
+            client=client,
+            settings=_test_settings(enable_search_grounding=True),
+            news_provider=news_provider,
+        )
 
         out_alert = await analyst.generate_anomaly_alert(user, trigger, ctx)
         out_pre = await analyst.generate_pre_market_brief(user, holdings, quotes, ctx)
@@ -190,6 +219,8 @@ class TestModelRoutingAndGrounding:
         assert out_alert == "*TCS Alert* • Down 4.04% today."
         assert out_pre and out_post and out_qa
         assert client.aio.models.generate_content.await_count == 4
+        news_provider.fetch_symbol_news.assert_not_called()
+        news_provider.fetch_market_news.assert_not_called()
 
         for call in client.aio.models.generate_content.await_args_list:
             assert call.kwargs["model"] == "gemini-3.8-flash"
@@ -321,9 +352,11 @@ class TestModelRoutingAndGrounding:
                 SimpleNamespace(text="*TCS Alert* • Retried without search.", parsed=None),
             ]
         )
+        news_provider = _make_mock_news_provider()
         analyst = GeminiAnalyst(
             client=client,
             settings=_test_settings(enable_search_grounding=True),
+            news_provider=news_provider,
         )
 
         with caplog.at_level(logging.WARNING):
@@ -336,19 +369,27 @@ class TestModelRoutingAndGrounding:
             "gemini-3.8-flash",
         ]
         _assert_google_search_enabled(calls[0].kwargs["config"])
+        assert "Recent Public Headlines (India):" not in calls[0].kwargs["contents"]
         assert calls[1].kwargs["config"].tools is None
+        assert "Recent Public Headlines (India):" in calls[1].kwargs["contents"]
+        assert "TCS signs European banking IT contract" in calls[1].kwargs["contents"]
+        news_provider.fetch_symbol_news.assert_awaited_once_with("TCS", limit=5, days=3)
         assert "retrying once without google_search" in caplog.text
 
     @pytest.mark.asyncio
-    async def test_search_grounding_toggle_false_skips_google_search_tool(self) -> None:
+    async def test_search_grounding_toggle_false_injects_rss_and_skips_search_tool(self) -> None:
+        assert Settings().GEMINI_ENABLE_SEARCH_GROUNDING is False
+
         user = _make_user()
         holdings = [_make_holding(user)]
         quotes = {"TCS": _make_quote()}
         ctx = _make_market_context()
         client = _make_mock_client("*Pre-Market Brief* • Flat cues.")
+        news_provider = _make_mock_news_provider()
         analyst = GeminiAnalyst(
             client=client,
             settings=_test_settings(enable_search_grounding=False),
+            news_provider=news_provider,
         )
 
         brief = await analyst.generate_pre_market_brief(user, holdings, quotes, ctx)
@@ -357,6 +398,11 @@ class TestModelRoutingAndGrounding:
         call = client.aio.models.generate_content.await_args
         assert call.kwargs["model"] == "gemini-3.8-flash"
         assert call.kwargs["config"].tools is None
+        assert "Recent Public Headlines (India):" in call.kwargs["contents"]
+        assert "Nifty 50 trades steady ahead of RBI commentary" in call.kwargs["contents"]
+        assert "TCS signs European banking IT contract" in call.kwargs["contents"]
+        news_provider.fetch_market_news.assert_awaited_once()
+        news_provider.fetch_symbol_news.assert_awaited_once()
 
 
 class TestInboundChatAndIntentParsing:
@@ -366,8 +412,12 @@ class TestInboundChatAndIntentParsing:
         user = _make_user(preferred_lang="en")
         repo = MagicMock()
         repo.create_oauth_state.return_value = "tok-abc123"
-        # No GEMINI_API_KEY and no client injected: proves zero LLM calls happen.
-        analyst = GeminiAnalyst(settings=Settings(BASE_URL="https://foliowatch.example.com"))
+        news_provider = _make_mock_news_provider()
+        # No GEMINI_API_KEY and no client injected: proves zero LLM or RSS calls happen.
+        analyst = GeminiAnalyst(
+            settings=Settings(BASE_URL="https://foliowatch.example.com"),
+            news_provider=news_provider,
+        )
 
         classified = await analyst.classify_inbound_message(raw_text)
         result = await analyst.handle_inbound_message(user, raw_text, repo)
@@ -376,6 +426,8 @@ class TestInboundChatAndIntentParsing:
         assert result.intent == "sync"
         assert "https://foliowatch.example.com/sync/start/tok-abc123" in result.reply_text
         repo.create_oauth_state.assert_called_once_with(user.id)
+        news_provider.fetch_symbol_news.assert_not_called()
+        news_provider.fetch_market_news.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_bought_20_tcs_at_3950_structured_json_parsing_and_trade_apply(self) -> None:
@@ -385,9 +437,16 @@ class TestInboundChatAndIntentParsing:
             '"tradingsymbol": "tcs", "quantity": 20, "price": 3950}'
         )
         client = _make_mock_client(json_payload)
-        analyst = GeminiAnalyst(client=client, settings=_test_settings())
+        news_provider = _make_mock_news_provider()
+        analyst = GeminiAnalyst(
+            client=client,
+            settings=_test_settings(),
+            news_provider=news_provider,
+        )
 
         parsed = await analyst.classify_inbound_message("Bought 20 TCS at 3950")
+        news_provider.fetch_symbol_news.assert_not_called()
+        news_provider.fetch_market_news.assert_not_called()
         assert parsed == InboundIntent(
             intent="portfolio_update",
             action="buy",

@@ -42,7 +42,9 @@ class Settings(BaseSettings):
     GEMINI_DAILY_MODEL: str = "gemini-3.8-flash"
     GEMINI_FALLBACK_MODEL: str = "gemini-3.5-flash-lite"
     GEMINI_INTENT_MODEL: str = "gemini-3.5-flash-lite"
-    GEMINI_ENABLE_SEARCH_GROUNDING: bool = True
+    # false uses free Google News India RSS (Free Tier ready);
+    # flip to true on Gemini Paid Tier for native Google Search grounding.
+    GEMINI_ENABLE_SEARCH_GROUNDING: bool = False
 
     # Meta WhatsApp Cloud API
     WHATSAPP_API_VERSION: str = "v21.0"

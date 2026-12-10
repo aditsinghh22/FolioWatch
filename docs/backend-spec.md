@@ -113,7 +113,7 @@ GEMINI_WEEKLY_MODEL=gemini-4-hydrogen
 GEMINI_DAILY_MODEL=gemini-3.8-flash
 GEMINI_FALLBACK_MODEL=gemini-3.5-flash-lite
 GEMINI_INTENT_MODEL=gemini-3.5-flash-lite
-GEMINI_ENABLE_SEARCH_GROUNDING=true
+GEMINI_ENABLE_SEARCH_GROUNDING=false   # false uses free Google News India RSS (Free Tier ready); flip to true on Gemini Paid Tier for native Google Search grounding
 
 # Meta WhatsApp Cloud API
 WHATSAPP_API_VERSION=v21.0
@@ -502,9 +502,10 @@ Files: `app/analyst/prompts.py`, `app/analyst/gemini_agent.py`.
     - `generate_weekly_review`.
     - Fallback chain on `429` / `RESOURCE_EXHAUSTED` / `503` / `UNAVAILABLE`: `[GEMINI_WEEKLY_MODEL, GEMINI_DAILY_MODEL, GEMINI_FALLBACK_MODEL]`.
     - Do not pass `temperature` / `top_p` / `top_k` when calling `gemini-4-hydrogen` (it ignores sampling params and uses default high thinking).
-- **Search Grounding Toggle (`settings.GEMINI_ENABLE_SEARCH_GROUNDING`, default `True`):**
-    - When `True`, grounded calls pass `tools=[types.Tool(google_search=types.GoogleSearch())]`. If the API rejects the `google_search` tool (e.g., Free Tier restriction), log a warning and retry the same model once without `google_search`.
-    - When `False`, skip `google_search` completely.
+- **Hybrid News & Search Grounding (`settings.GEMINI_ENABLE_SEARCH_GROUNDING`, default `False`):**
+    - **Free Tier (`False`, default):** Fetches live Indian market and stock headlines from `GoogleNewsRSSProvider` (`app/market/news_provider.py`, free Google News India RSS) and injects a compact `Recent Public Headlines (India)` section into the prompt while skipping the `google_search` tool.
+    - **Paid Tier (`True`):** Attempts native `tools=[types.Tool(google_search=types.GoogleSearch())]` first without fetching RSS. If the API rejects `google_search` (e.g., Free Tier restriction), logs a warning, fetches RSS headlines, and retries the same model once without `google_search`.
+    - `classify_inbound_message` and the deterministic `"sync"` fast path never invoke RSS news fetching.
 - **Intent Classification (`settings.GEMINI_INTENT_MODEL`, default `gemini-3.5-flash-lite`, Structured JSON, NO search tool):**
     - `classify_inbound_message` using `response_mime_type="application/json"` and Pydantic schema `InboundIntent` (so chat parsing does not consume the 20 RPD daily quota).
 
