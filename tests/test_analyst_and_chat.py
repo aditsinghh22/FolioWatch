@@ -1,0 +1,338 @@
+"""Unit tests for Gemini AI Analyst prompts, model routing, grounding, and 2-way chat."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import pytest
+from google.genai import types
+
+from app.analyst.gemini_agent import GeminiAnalyst, InboundIntent
+from app.analyst.prompts import (
+    FALLBACK_NO_NEWS_TEXT,
+    build_anomaly_alert_prompts,
+    build_chat_question_prompts,
+    build_post_market_prompts,
+    build_pre_market_prompts,
+    build_weekly_review_prompts,
+)
+from app.config import Settings
+from app.db.models import AnomalyTrigger, ChatMessage, Holding, MarketContext, Quote, User
+
+
+def _make_user(*, preferred_lang: str = "en") -> User:
+    return User(
+        id=uuid4(),
+        display_name="Adit",
+        whatsapp_phone="919876543210",
+        preferred_lang=preferred_lang,  # type: ignore[arg-type]
+    )
+
+
+def _make_holding(user: User, symbol: str = "TCS", qty: str = "20", avg: str = "3950") -> Holding:
+    return Holding(
+        user_id=user.id,
+        tradingsymbol=symbol,
+        exchange="NSE",
+        sector="IT",
+        quantity=Decimal(qty),
+        average_price=Decimal(avg),
+    )
+
+
+def _make_quote(symbol: str = "TCS", price: float = 3800.0, prev_close: float = 3960.0) -> Quote:
+    day_pct = ((price - prev_close) / prev_close) * 100.0
+    return Quote(
+        tradingsymbol=symbol,
+        price=price,
+        prev_close=prev_close,
+        day_change_pct=day_pct,
+        volume=2_500_000,
+        avg_volume_20d=1_000_000,
+        sector="IT",
+    )
+
+
+def _make_trigger(user: User) -> AnomalyTrigger:
+    return AnomalyTrigger(
+        user_id=user.id,
+        tradingsymbol="TCS",
+        alert_type="intraday_pct",
+        severity_tier=1,
+        dedupe_key=f"{user.id}:TCS:2026-12-10:intraday_pct:t1",
+        current_price=3800.0,
+        prev_close=3960.0,
+        day_change_pct=-4.04,
+        quantity=20.0,
+        average_price=3950.0,
+        position_value_inr=76000.0,
+        portfolio_weight_pct=45.0,
+        day_pnl_inr=-3200.0,
+        total_pnl_inr=-3000.0,
+        sector="IT",
+        sector_change_pct=-1.8,
+        nifty50_pct=-0.45,
+    )
+
+
+def _make_market_context() -> MarketContext:
+    return MarketContext(
+        nifty50_pct=-0.45,
+        india_vix=14.2,
+        sector_changes={"IT": -1.8, "BANK": 0.3},
+    )
+
+
+def _make_mock_client(response_text: str, parsed: object | None = None) -> MagicMock:
+    client = MagicMock()
+    client.aio = MagicMock()
+    client.aio.models = MagicMock()
+    client.aio.models.generate_content = AsyncMock(
+        return_value=SimpleNamespace(text=response_text, parsed=parsed)
+    )
+    return client
+
+
+def _test_settings() -> Settings:
+    return Settings(
+        BASE_URL="https://foliowatch.example.com",
+        GEMINI_API_KEY="dummy-test-key",
+        GEMINI_FLASH_MODEL="gemini-2.5-flash",
+        GEMINI_PRO_MODEL="gemini-2.5-pro",
+    )
+
+
+def _assert_google_search_enabled(config: types.GenerateContentConfig) -> None:
+    assert config.tools is not None
+    assert len(config.tools) == 1
+    assert config.tools[0].google_search is not None
+
+
+class TestPromptSelectionAndGuardrails:
+    def test_english_and_hinglish_prompt_selection(self) -> None:
+        en_user = _make_user(preferred_lang="en")
+        hi_user = _make_user(preferred_lang="hinglish")
+        trigger = _make_trigger(en_user)
+        market_ctx = _make_market_context()
+
+        en_sys, en_usr = build_anomaly_alert_prompts(en_user, trigger, market_ctx)
+        hi_sys, hi_usr = build_anomaly_alert_prompts(hi_user, trigger, market_ctx)
+
+        assert "crisp, clear English" in en_sys
+        assert "WhatsApp Hinglish" in hi_sys
+        assert "TCS" in en_usr and "TCS" in hi_usr
+        assert "120 words" in en_sys
+        assert FALLBACK_NO_NEWS_TEXT in en_sys
+        assert "NEVER recommend buying, selling, holding" in en_sys
+
+    def test_brief_and_review_prompts_enforce_guardrails(self) -> None:
+        user = _make_user(preferred_lang="hinglish")
+        holdings = [_make_holding(user)]
+        quotes = {"TCS": _make_quote()}
+        ctx = _make_market_context()
+
+        pre_sys, pre_usr = build_pre_market_prompts(user, holdings, quotes, ctx)
+        post_sys, post_usr = build_post_market_prompts(user, holdings, quotes, ctx)
+        weekly_sys, weekly_usr = build_weekly_review_prompts(user, holdings, quotes, ctx)
+
+        for sys_prompt in (pre_sys, post_sys, weekly_sys):
+            assert "WhatsApp Hinglish" in sys_prompt
+            assert "NEVER recommend buying, selling, holding" in sys_prompt
+            assert FALLBACK_NO_NEWS_TEXT in sys_prompt
+
+        assert "220 words" in pre_sys
+        assert "220 words" in post_sys
+        assert "Nifty 50" in pre_usr
+        assert "TCS" in post_usr
+        assert "Sector Allocation" in weekly_usr
+
+    def test_chat_prompt_slices_last_six_messages(self) -> None:
+        user = _make_user(preferred_lang="en")
+        holdings = [_make_holding(user)]
+        quotes = {"TCS": _make_quote()}
+        history = [
+            ChatMessage(user_id=user.id, direction="inbound", body=f"msg-{i}")
+            for i in range(10)
+        ]
+
+        _, usr_prompt = build_chat_question_prompts(
+            user, "Why is TCS down?", holdings, quotes, history
+        )
+        assert "msg-3" not in usr_prompt
+        for i in range(4, 10):
+            assert f"msg-{i}" in usr_prompt
+
+
+class TestModelRoutingAndGrounding:
+    @pytest.mark.asyncio
+    async def test_flash_routing_with_google_search_grounding(self) -> None:
+        user = _make_user()
+        holdings = [_make_holding(user)]
+        quotes = {"TCS": _make_quote()}
+        ctx = _make_market_context()
+        trigger = _make_trigger(user)
+        client = _make_mock_client("*TCS Alert* • Down 4.04% today.")
+        analyst = GeminiAnalyst(client=client, settings=_test_settings())
+
+        out_alert = await analyst.generate_anomaly_alert(user, trigger, ctx)
+        out_pre = await analyst.generate_pre_market_brief(user, holdings, quotes, ctx)
+        out_post = await analyst.generate_post_market_wrap(user, holdings, quotes, ctx)
+        out_qa = await analyst.answer_user_question(user, "How is TCS?", holdings, quotes, [])
+
+        assert out_alert == "*TCS Alert* • Down 4.04% today."
+        assert out_pre and out_post and out_qa
+        assert client.aio.models.generate_content.await_count == 4
+
+        for call in client.aio.models.generate_content.await_args_list:
+            assert call.kwargs["model"] == "gemini-2.5-flash"
+            _assert_google_search_enabled(call.kwargs["config"])
+
+    @pytest.mark.asyncio
+    async def test_weekly_review_routes_to_pro_with_grounding(self) -> None:
+        user = _make_user()
+        holdings = [_make_holding(user)]
+        quotes = {"TCS": _make_quote()}
+        ctx = _make_market_context()
+        client = _make_mock_client("*Weekly Review* • IT sector moved -1.8%.")
+        analyst = GeminiAnalyst(client=client, settings=_test_settings())
+
+        review = await analyst.generate_weekly_review(user, holdings, quotes, ctx)
+
+        assert "Weekly Review" in review
+        call = client.aio.models.generate_content.await_args
+        assert call.kwargs["model"] == "gemini-2.5-pro"
+        _assert_google_search_enabled(call.kwargs["config"])
+
+
+class TestInboundChatAndIntentParsing:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw_text", ["sync", "  SYNC  ", "/sync", "Refresh"])
+    async def test_sync_fast_path_skips_llm(self, raw_text: str) -> None:
+        user = _make_user(preferred_lang="en")
+        repo = MagicMock()
+        repo.create_oauth_state.return_value = "tok-abc123"
+        # No GEMINI_API_KEY and no client injected: proves zero LLM calls happen.
+        analyst = GeminiAnalyst(settings=Settings(BASE_URL="https://foliowatch.example.com"))
+
+        classified = await analyst.classify_inbound_message(raw_text)
+        result = await analyst.handle_inbound_message(user, raw_text, repo)
+
+        assert classified == InboundIntent(intent="sync")
+        assert result.intent == "sync"
+        assert "https://foliowatch.example.com/sync/start/tok-abc123" in result.reply_text
+        repo.create_oauth_state.assert_called_once_with(user.id)
+
+    @pytest.mark.asyncio
+    async def test_bought_20_tcs_at_3950_structured_json_parsing_and_trade_apply(self) -> None:
+        user = _make_user(preferred_lang="en")
+        json_payload = (
+            '{"intent": "portfolio_update", "action": "buy", '
+            '"tradingsymbol": "tcs", "quantity": 20, "price": 3950}'
+        )
+        client = _make_mock_client(json_payload)
+        analyst = GeminiAnalyst(client=client, settings=_test_settings())
+
+        parsed = await analyst.classify_inbound_message("Bought 20 TCS at 3950")
+        assert parsed == InboundIntent(
+            intent="portfolio_update",
+            action="buy",
+            tradingsymbol="TCS",
+            quantity=20.0,
+            price=3950.0,
+        )
+
+        call = client.aio.models.generate_content.await_args
+        assert call.kwargs["model"] == "gemini-2.5-flash"
+        cfg = call.kwargs["config"]
+        assert cfg.response_mime_type == "application/json"
+        assert cfg.response_schema is InboundIntent
+        assert cfg.tools is None
+
+        repo = MagicMock()
+        repo.apply_manual_trade.return_value = _make_holding(user, "TCS", "20", "3950.0000")
+
+        chat_result = await analyst.handle_inbound_message(user, "Bought 20 TCS at 3950", repo)
+        repo.apply_manual_trade.assert_called_once_with(
+            user.id,
+            "TCS",
+            "buy",
+            Decimal("20"),
+            Decimal("3950.0"),
+        )
+        assert chat_result.intent == "portfolio_update"
+        assert "TCS" in chat_result.reply_text
+        assert "20 shares" in chat_result.reply_text
+
+    @pytest.mark.asyncio
+    async def test_buy_without_price_prompts_for_buy_price(self) -> None:
+        user = _make_user(preferred_lang="hinglish")
+        json_payload = (
+            '{"intent": "portfolio_update", "action": "buy", '
+            '"tradingsymbol": "INFY", "quantity": 10, "price": null}'
+        )
+        client = _make_mock_client(json_payload)
+        analyst = GeminiAnalyst(client=client, settings=_test_settings())
+        repo = MagicMock()
+
+        chat_result = await analyst.handle_inbound_message(user, "Bought 10 INFY", repo)
+
+        repo.apply_manual_trade.assert_not_called()
+        assert chat_result.intent == "portfolio_update"
+        assert "INFY" in chat_result.reply_text
+        assert "price" in chat_result.reply_text.lower()
+
+    @pytest.mark.asyncio
+    async def test_question_intent_passes_holdings_quotes_and_history(self) -> None:
+        user = _make_user(preferred_lang="en")
+        holdings = [_make_holding(user, "TCS")]
+        history = [
+            ChatMessage(user_id=user.id, direction="inbound", body=f"prev-{i}")
+            for i in range(6)
+        ]
+
+        client = MagicMock()
+        client.aio = MagicMock()
+        client.aio.models = MagicMock()
+        client.aio.models.generate_content = AsyncMock(
+            side_effect=[
+                SimpleNamespace(
+                    text='{"intent": "question", "action": null, '
+                    '"tradingsymbol": null, "quantity": null, "price": null}',
+                    parsed=None,
+                ),
+                SimpleNamespace(
+                    text="• *TCS* is down 4.04% amid IT sector weakness.",
+                    parsed=None,
+                ),
+            ]
+        )
+
+        repo = MagicMock()
+        repo.get_user_holdings.return_value = holdings
+        repo.get_recent_chat_history.return_value = history
+
+        market_provider = MagicMock()
+        market_provider.fetch_quotes = AsyncMock(return_value={"TCS": _make_quote("TCS")})
+
+        analyst = GeminiAnalyst(client=client, settings=_test_settings())
+        result = await analyst.handle_inbound_message(
+            user,
+            "Why did TCS fall today?",
+            repo,
+            market_provider=market_provider,
+        )
+
+        assert result.intent == "question"
+        assert "TCS" in result.reply_text
+        repo.get_user_holdings.assert_called_once_with(user.id)
+        repo.get_recent_chat_history.assert_called_once_with(user.id, 6)
+        market_provider.fetch_quotes.assert_awaited_once_with(["TCS"])
+
+        qa_call = client.aio.models.generate_content.await_args_list[1]
+        assert qa_call.kwargs["model"] == "gemini-2.5-flash"
+        _assert_google_search_enabled(qa_call.kwargs["config"])
+        assert "prev-5" in qa_call.kwargs["contents"]
+        assert "ltp=₹3,800.00" in qa_call.kwargs["contents"]

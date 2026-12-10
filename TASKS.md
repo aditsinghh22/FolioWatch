@@ -52,7 +52,7 @@
 
 ## Phase 5 — Gemini AI Analyst
 
-- [ ] **T11** `app/analyst/prompts.py` + `app/analyst/gemini_agent.py` + `tests/test_analyst_and_chat.py` — spec §9.
+- [x] **T11** `app/analyst/prompts.py` + `app/analyst/gemini_agent.py` + `tests/test_analyst_and_chat.py` — spec §9.
     - **AC:** Flash/Pro model routing, Google Search grounding tool wiring, English/Hinglish prompt selection, `"sync"` fast-path (no LLM), and `"Bought 20 TCS at 3950"` structured JSON intent parsing pass mocked unit tests; `verify.py` exits `0`.
 
 ---
