@@ -59,7 +59,7 @@
 
 ## Phase 6 — WhatsApp Cloud API & Webhooks
 
-- [ ] **T12** `app/channels/base.py` + `app/channels/whatsapp.py` + `app/routes/webhooks.py` + `tests/test_whatsapp_webhook.py` — spec §10.
+- [x] **T12** `app/channels/base.py` + `app/channels/whatsapp.py` + `app/routes/webhooks.py` + `tests/test_whatsapp_webhook.py` — spec §10.
     - **AC:** `DRY_RUN=true` logs locally with zero HTTP calls; 24-hour window switches between free-form text and Meta template; valid vs invalid `X-Hub-Signature-256` returns `200` vs `403`; duplicate `wa_message_id` is ignored idempotently; `verify.py` exits `0`.
 
 ---
