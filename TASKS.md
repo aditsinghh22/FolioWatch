@@ -66,7 +66,7 @@
 
 ## Phase 7 — Scheduler, App Wiring & Live Sandbox Check
 
-- [ ] **T13** `app/scheduler/jobs.py`, `app/routes/health.py`, `app/routes/admin.py`, `app/main.py`, `Dockerfile` + `tests/test_admin_routes.py` — spec §11, §12.3.
+- [x] **T13** `app/scheduler/jobs.py`, `app/routes/health.py`, `app/routes/admin.py`, `app/main.py`, `Dockerfile` + `tests/test_admin_routes.py` — spec §11, §12.3.
     - **AC:** `GET /health` returns IST time & market status; `/admin/*` returns `403` without valid `X-Internal-Secret`; APScheduler registers all 5 IST jobs inside FastAPI lifespan; `Dockerfile` runs `--workers 1`; `verify.py` exits `0`.
 - [ ] **T14** **⚠ MANUAL E2E CHECKPOINT (Live Cloud Test):**
     1. Fill `.env` with your hosted Supabase URL + service role key, Gemini API key, Fernet key, and Meta Free Test Number credentials (`DRY_RUN=false`).
