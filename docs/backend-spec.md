@@ -124,6 +124,12 @@ WHATSAPP_VERIFY_TOKEN=                  # Used for GET /webhooks/whatsapp handsh
 WHATSAPP_USE_TEMPLATES=false            # false in sandbox/dev; true in prod for out-of-window alerts
 WHATSAPP_ALERT_TEMPLATE_NAME=foliowatch_alert
 WHATSAPP_TEMPLATE_LANG=en
+
+# Notification Channel Selector & Telegram Bot API
+NOTIFICATION_CHANNEL=whatsapp           # whatsapp | telegram
+TELEGRAM_BOT_TOKEN=                     # Bot token from @BotFather
+TELEGRAM_WEBHOOK_SECRET=                # Secret for X-Telegram-Bot-Api-Secret-Token header validation
+TELEGRAM_POLLING_ENABLED=false          # true enables local getUpdates long polling (no ngrok needed when DRY_RUN=false)
 ```
 
 ### 1.3 Local Development Commands (No Docker)
@@ -570,6 +576,14 @@ class NotificationChannel(ABC):
     4. Look up user by `from_phone`; ignore unknown numbers (`200 OK`).
     5. Dispatch `handle_inbound_message` via FastAPI `BackgroundTasks` and immediately return `200 OK`.
 
+### 10.4 Pluggable Telegram Bot API Channel (`app/channels/telegram.py`)
+
+- Selected via `NOTIFICATION_CHANNEL=telegram` in `create_notification_channel()` (default remains `whatsapp` / `WhatsAppChannel`).
+- Endpoint: `POST https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage`, reading recipient from `users.telegram_chat_id` (migration `0006_telegram_chat_id.sql`).
+- Formats WhatsApp-style `*bold*` into Telegram HTML (`<b>...</b>` after escaping `&`, `<`, `>`), chunks payloads longer than 4,096 characters, and retries once as plain text on HTTP 400 entity-parsing errors.
+- **`POST /webhooks/telegram`:** Verifies `X-Telegram-Bot-Api-Secret-Token` via `hmac.compare_digest` (`403` on failure), deduplicates via `tg:{update_id}`, looks up active user via `get_user_by_telegram_chat_id`, and dispatches `GeminiAnalyst` in `BackgroundTasks`.
+- **Local `getUpdates` Long Polling:** When `NOTIFICATION_CHANNEL=telegram`, `TELEGRAM_POLLING_ENABLED=true`, and `DRY_RUN=false`, FastAPI lifespan runs an async `getUpdates` polling loop (`offset = last_update_id + 1`) routed into the same inbound handler for local 2-way chat without `ngrok`.
+
 ---
 
 ## 11. Scheduler, FastAPI Lifespan & Routes
@@ -595,6 +609,7 @@ Configure `AsyncIOScheduler(timezone=IST)` started in FastAPI's `lifespan` conte
 | `GET /sync/callback/{user_id}`       | Active `oauth_states` row | Exchanges `request_token`, caches holdings in Supabase, sends WhatsApp confirmation. |
 | `GET /webhooks/whatsapp`             | `WHATSAPP_VERIFY_TOKEN`   | Meta webhook verification handshake.                                                 |
 | `POST /webhooks/whatsapp`            | `X-Hub-Signature-256`     | Receives inbound WhatsApp messages and dispatches 2-way chat.                        |
+| `POST /webhooks/telegram`            | `X-Telegram-Bot-Api-Secret-Token` | Receives inbound Telegram updates and dispatches 2-way chat.                 |
 | `POST /admin/run-watchdog`           | `X-Internal-Secret`       | Manually triggers one watchdog tick (`?force=true` bypasses market-hours check).     |
 | `POST /admin/run-brief/{brief_type}` | `X-Internal-Secret`       | Manually triggers `pre_market`, `post_market`, or `weekly_review`.                   |
 | `POST /admin/sync-link/{user_id}`    | `X-Internal-Secret`       | Generates and returns a 1-tap Zerodha sync URL.                                      |

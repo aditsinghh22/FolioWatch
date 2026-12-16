@@ -31,6 +31,7 @@ class User(BaseModel):
     id: UUID
     display_name: str
     whatsapp_phone: str
+    telegram_chat_id: str | None = None
     preferred_lang: Literal["en", "hinglish"] = "en"
 
     alert_pct_threshold: Decimal = Decimal("3.00")

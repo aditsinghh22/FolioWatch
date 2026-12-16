@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 from cryptography.fernet import Fernet
 from pydantic import field_validator
@@ -55,6 +56,12 @@ class Settings(BaseSettings):
     WHATSAPP_USE_TEMPLATES: bool = False
     WHATSAPP_ALERT_TEMPLATE_NAME: str = "foliowatch_alert"
     WHATSAPP_TEMPLATE_LANG: str = "en"
+
+    # Notification Channel Selector & Telegram Bot API
+    NOTIFICATION_CHANNEL: Literal["whatsapp", "telegram"] = "whatsapp"
+    TELEGRAM_BOT_TOKEN: str = ""
+    TELEGRAM_WEBHOOK_SECRET: str = ""
+    TELEGRAM_POLLING_ENABLED: bool = False
 
     @field_validator("ENCRYPTION_KEY")
     @classmethod

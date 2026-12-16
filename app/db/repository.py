@@ -72,6 +72,21 @@ class PortfolioRepository:
         rows = resp.data or []
         return User.model_validate(rows[0]) if rows else None
 
+    def get_user_by_telegram_chat_id(self, chat_id: str) -> User | None:
+        """Fetch a user by Telegram chat ID, or None if unknown."""
+        normalized = str(chat_id).strip()
+        if not normalized:
+            return None
+        resp = (
+            self._client.table("users")
+            .select("*")
+            .eq("telegram_chat_id", normalized)
+            .limit(1)
+            .execute()
+        )
+        rows = resp.data or []
+        return User.model_validate(rows[0]) if rows else None
+
     def touch_user_inbound_timestamp(self, user_id: UUID, at: datetime) -> None:
         """Update last_whatsapp_inbound_at for 24-hour messaging window tracking."""
         now_iso = _to_utc_iso(now_utc())

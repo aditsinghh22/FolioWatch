@@ -10,8 +10,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from app.analyst.gemini_agent import GeminiAnalyst
-from app.channels.base import NotificationChannel
-from app.channels.whatsapp import WhatsAppChannel
+from app.channels import NotificationChannel, create_notification_channel
 from app.config import Settings, get_settings
 from app.db.repository import PortfolioRepository
 from app.market.base import MarketDataProvider
@@ -76,7 +75,7 @@ def get_notification_channel(
     channel = getattr(request.app.state, "notification_channel", None)
     if channel is not None:
         return channel
-    return WhatsAppChannel(settings=settings)
+    return create_notification_channel(settings)
 
 
 router = APIRouter(

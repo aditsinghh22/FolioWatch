@@ -72,9 +72,9 @@ def get_notification_channel(request: Request) -> Any | None:
     if channel is not None:
         return channel
     try:
-        from app.channels.whatsapp import WhatsAppChannel
+        from app.channels import create_notification_channel
 
-        return WhatsAppChannel()
+        return create_notification_channel(get_settings())
     except ImportError:
         return None
 

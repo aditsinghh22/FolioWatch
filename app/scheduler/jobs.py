@@ -12,8 +12,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from app.analyst.gemini_agent import GeminiAnalyst
-from app.channels.base import NotificationChannel
-from app.channels.whatsapp import WhatsAppChannel
+from app.channels import NotificationChannel, create_notification_channel
 from app.db.models import AlertRecord, AnomalyTrigger, MarketContext, Quote, User
 from app.db.repository import PortfolioRepository
 from app.market.base import MarketDataProvider, get_sector_for_symbol
@@ -317,7 +316,7 @@ def create_scheduler(
         resolved_repo = repo or state_repo or PortfolioRepository()
         resolved_market = market_provider or state_market or YFinanceMarketDataProvider()
         resolved_analyst = analyst or state_analyst or GeminiAnalyst()
-        resolved_channel = channel or state_channel or WhatsAppChannel()
+        resolved_channel = channel or state_channel or create_notification_channel()
         return resolved_repo, resolved_market, resolved_analyst, resolved_channel
 
     async def _watchdog_job() -> None:
