@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
@@ -17,12 +19,14 @@ from app.analyst.prompts import (
     FALLBACK_NO_NEWS_TEXT,
     build_anomaly_alert_prompts,
     build_chat_question_prompts,
+    build_intent_classifier_prompts,
     build_post_market_prompts,
     build_pre_market_prompts,
     build_weekly_review_prompts,
 )
 from app.config import Settings
 from app.db.models import AnomalyTrigger, ChatMessage, Holding, MarketContext, Quote, User
+from app.db.repository import PortfolioRepository
 from app.market.news_provider import NewsHeadline, NewsProvider
 
 
@@ -140,6 +144,112 @@ def _assert_google_search_enabled(config: types.GenerateContentConfig) -> None:
     assert config.tools[0].google_search is not None
 
 
+class _LocalTableQuery:
+    """Minimal in-memory PostgREST mock supporting holdings and chat_messages."""
+
+    def __init__(self, tables: dict[str, list[dict[str, Any]]], table_name: str) -> None:
+        self._tables = tables
+        self._table_name = table_name
+        self._op = "select"
+        self._payload: Any = None
+        self._on_conflict: str | None = None
+        self._filters: list[tuple[str, str, Any]] = []
+        self._order_col: str | None = None
+        self._order_desc = False
+        self._limit: int | None = None
+
+    def select(self, _columns: str = "*") -> _LocalTableQuery:
+        self._op = "select"
+        return self
+
+    def insert(self, payload: dict[str, Any]) -> _LocalTableQuery:
+        self._op = "insert"
+        self._payload = payload
+        return self
+
+    def upsert(self, payload: dict[str, Any], on_conflict: str | None = None) -> _LocalTableQuery:
+        self._op = "upsert"
+        self._payload = payload
+        self._on_conflict = on_conflict
+        return self
+
+    def eq(self, col: str, val: Any) -> _LocalTableQuery:
+        self._filters.append(("eq", col, val))
+        return self
+
+    def gt(self, col: str, val: Any) -> _LocalTableQuery:
+        self._filters.append(("gt", col, val))
+        return self
+
+    def order(self, col: str, desc: bool = False) -> _LocalTableQuery:
+        self._order_col = col
+        self._order_desc = desc
+        return self
+
+    def limit(self, count: int) -> _LocalTableQuery:
+        self._limit = count
+        return self
+
+    def _matches(self, row: dict[str, Any]) -> bool:
+        for op, col, val in self._filters:
+            cell = row.get(col)
+            if op == "eq" and cell != val:
+                return False
+            if op == "gt":
+                if cell is None:
+                    return False
+                if float(cell) <= float(val):
+                    return False
+        return True
+
+    def execute(self) -> SimpleNamespace:
+        rows = self._tables.setdefault(self._table_name, [])
+        if self._op == "select":
+            matched = [dict(r) for r in rows if self._matches(r)]
+            if self._order_col is not None:
+                matched.sort(key=lambda r: r.get(self._order_col) or "", reverse=self._order_desc)
+            if self._limit is not None:
+                matched = matched[: self._limit]
+            return SimpleNamespace(data=matched)
+
+        if self._op == "insert":
+            item = dict(self._payload)
+            item.setdefault("id", str(uuid4()))
+            if self._table_name == "chat_messages" and "created_at" not in item:
+                ts = datetime(2026, 12, 16, 9, 0, tzinfo=UTC) + timedelta(seconds=len(rows))
+                item["created_at"] = ts.isoformat()
+            rows.append(item)
+            return SimpleNamespace(data=[dict(item)])
+
+        if self._op == "upsert":
+            item = dict(self._payload)
+            item.setdefault("id", str(uuid4()))
+            keys = [k.strip() for k in (self._on_conflict or "").split(",") if k.strip()]
+            idx = next(
+                (
+                    i
+                    for i, existing in enumerate(rows)
+                    if all(existing.get(k) == item.get(k) for k in keys)
+                ),
+                None,
+            )
+            if idx is not None:
+                rows[idx] = {**rows[idx], **item}
+                return SimpleNamespace(data=[dict(rows[idx])])
+            rows.append(item)
+            return SimpleNamespace(data=[dict(item)])
+
+        raise AssertionError(f"Unsupported op: {self._op}")
+
+
+class _LocalSupabaseClient:
+    def __init__(self) -> None:
+        self.tables: dict[str, list[dict[str, Any]]] = {"holdings": [], "chat_messages": []}
+
+    def table(self, name: str) -> _LocalTableQuery:
+        return _LocalTableQuery(self.tables, name)
+
+
 class TestPromptSelectionAndGuardrails:
     def test_english_and_hinglish_prompt_selection(self) -> None:
         en_user = _make_user(preferred_lang="en")
@@ -193,6 +303,36 @@ class TestPromptSelectionAndGuardrails:
         assert "msg-3" not in usr_prompt
         for i in range(4, 10):
             assert f"msg-{i}" in usr_prompt
+
+    def test_chat_question_prompt_includes_read_only_anti_hallucination_guardrail(self) -> None:
+        user = _make_user(preferred_lang="en")
+        holdings = [_make_holding(user)]
+        sys_prompt, _ = build_chat_question_prompts(
+            user, "Did my TCS update?", holdings, {"TCS": _make_quote()}
+        )
+
+        assert "NO database write access" in sys_prompt
+        assert (
+            "NEVER claim, confirm, or imply that a holding or trade was added, updated"
+            in sys_prompt
+        )
+        assert "Bought 2 TCS at 3950" in sys_prompt
+
+    def test_intent_classifier_prompt_includes_recent_history_and_flexible_phrasing(self) -> None:
+        user = _make_user()
+        history = [
+            ChatMessage(user_id=user.id, direction="inbound", body=f"turn-{i}")
+            for i in range(8)
+        ]
+        sys_prompt, usr_prompt = build_intent_classifier_prompts("3950", chat_history=history)
+
+        assert "bought 2 more TCS at 3950" in sys_prompt
+        assert "bought 2 INFY more at 1125" in sys_prompt
+        assert "at current rate" in sys_prompt
+        assert "turn-1" not in usr_prompt
+        for i in range(2, 8):
+            assert f"turn-{i}" in usr_prompt
+        assert "Current Message: 3950" in usr_prompt
 
 
 class TestModelRoutingAndGrounding:
@@ -547,3 +687,250 @@ class TestInboundChatAndIntentParsing:
         _assert_google_search_enabled(qa_call.kwargs["config"])
         assert "prev-5" in qa_call.kwargs["contents"]
         assert "ltp=₹3,800.00" in qa_call.kwargs["contents"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("phrase", "symbol", "qty", "price", "ret_qty", "ret_avg"),
+        [
+            ("bought 2 more TCS at 3950", "TCS", 2.0, 3950.0, "12", "3825.0000"),
+            ("bought 2 INFY more at 1125", "INFY", 2.0, 1125.0, "2", "1125.0000"),
+        ],
+    )
+    async def test_flexible_trade_phrasings_parse_and_confirm_from_repository(
+        self,
+        phrase: str,
+        symbol: str,
+        qty: float,
+        price: float,
+        ret_qty: str,
+        ret_avg: str,
+    ) -> None:
+        user = _make_user(preferred_lang="en")
+        json_payload = (
+            f'{{"intent": "portfolio_update", "action": "buy", '
+            f'"tradingsymbol": "{symbol}", "quantity": {qty}, "price": {price}}}'
+        )
+        client = _make_mock_client(json_payload)
+        analyst = GeminiAnalyst(client=client, settings=_test_settings())
+
+        repo = MagicMock()
+        repo.get_recent_chat_history.return_value = []
+        repo.apply_manual_trade.return_value = _make_holding(user, symbol, ret_qty, ret_avg)
+
+        result = await analyst.handle_inbound_message(user, phrase, repo)
+
+        repo.apply_manual_trade.assert_called_once_with(
+            user.id,
+            symbol,
+            "buy",
+            Decimal(str(qty)),
+            Decimal(str(price)),
+        )
+        assert result.intent == "portfolio_update"
+        expected_reply = (
+            f"Updated *{symbol}*: {ret_qty} shares @ ₹{float(ret_avg):,.2f} avg."
+        )
+        assert result.reply_text == expected_reply
+
+    @pytest.mark.asyncio
+    async def test_two_turn_trade_flow_passes_history_and_updates_tcs_10_to_12(self) -> None:
+        user = _make_user(preferred_lang="en")
+        db_client = _LocalSupabaseClient()
+        db_client.tables["holdings"].append(
+            {
+                "id": str(uuid4()),
+                "user_id": str(user.id),
+                "tradingsymbol": "TCS",
+                "exchange": "NSE",
+                "isin": None,
+                "sector": "IT",
+                "quantity": "10.0000",
+                "average_price": "3800.0000",
+                "last_known_price": "3800.0000",
+                "source": "zerodha",
+            }
+        )
+        repo = PortfolioRepository(client=db_client)
+
+        client = MagicMock()
+        client.aio = MagicMock()
+        client.aio.models = MagicMock()
+        client.aio.models.generate_content = AsyncMock(
+            side_effect=[
+                SimpleNamespace(
+                    text=(
+                        '{"intent": "portfolio_update", "action": "buy", '
+                        '"tradingsymbol": "TCS", "quantity": 2, "price": null}'
+                    ),
+                    parsed=None,
+                ),
+                SimpleNamespace(
+                    text=(
+                        '{"intent": "portfolio_update", "action": "buy", '
+                        '"tradingsymbol": "TCS", "quantity": 2, "price": 3950}'
+                    ),
+                    parsed=None,
+                ),
+            ]
+        )
+        analyst = GeminiAnalyst(client=client, settings=_test_settings())
+
+        # Turn 1: user omits numeric price ("at current rate") -> bot asks for price, no DB write.
+        turn1 = await analyst.handle_inbound_message(
+            user, "Bought 2 more TCS at current rate", repo
+        )
+        assert turn1.intent == "portfolio_update"
+        assert "What was your buy price per share" in turn1.reply_text
+        holdings_after_t1 = repo.get_user_holdings(user.id)
+        assert len(holdings_after_t1) == 1
+        assert holdings_after_t1[0].quantity == Decimal("10.0000")
+
+        # Persist Turn 1 messages just as the webhook handler does.
+        repo.insert_chat_message(
+            ChatMessage(
+                user_id=user.id,
+                direction="inbound",
+                body="Bought 2 more TCS at current rate",
+                intent=turn1.intent,
+            )
+        )
+        repo.insert_chat_message(
+            ChatMessage(
+                user_id=user.id,
+                direction="outbound",
+                body=turn1.reply_text,
+                intent=turn1.intent,
+            )
+        )
+
+        # Turn 2: user replies only with the price -> recent chat history is passed to extractor.
+        turn2 = await analyst.handle_inbound_message(user, "3950", repo)
+        assert turn2.intent == "portfolio_update"
+        assert turn2.reply_text == "Updated *TCS*: 12 shares @ ₹3,825.00 avg."
+
+        turn2_call = client.aio.models.generate_content.await_args_list[1]
+        assert "Bought 2 more TCS at current rate" in turn2_call.kwargs["contents"]
+        assert "What was your buy price per share" in turn2_call.kwargs["contents"]
+        assert "Current Message: 3950" in turn2_call.kwargs["contents"]
+
+        holdings_after_t2 = repo.get_user_holdings(user.id)
+        assert len(holdings_after_t2) == 1
+        assert holdings_after_t2[0].quantity == Decimal("12.0000")
+        assert holdings_after_t2[0].average_price == Decimal("3825.0000")
+
+    @pytest.mark.asyncio
+    async def test_two_turn_trade_flow_rescues_bare_price_when_classifier_returns_question(
+        self,
+    ) -> None:
+        user = _make_user(preferred_lang="en")
+        db_client = _LocalSupabaseClient()
+        db_client.tables["holdings"].append(
+            {
+                "id": str(uuid4()),
+                "user_id": str(user.id),
+                "tradingsymbol": "TCS",
+                "exchange": "NSE",
+                "isin": None,
+                "sector": "IT",
+                "quantity": "10.0000",
+                "average_price": "3800.0000",
+                "last_known_price": "3800.0000",
+                "source": "zerodha",
+            }
+        )
+        repo = PortfolioRepository(client=db_client)
+        repo.insert_chat_message(
+            ChatMessage(
+                user_id=user.id,
+                direction="inbound",
+                body="Bought 2 more TCS at current rate",
+                intent="portfolio_update",
+            )
+        )
+        repo.insert_chat_message(
+            ChatMessage(
+                user_id=user.id,
+                direction="outbound",
+                body="Got it — buying 2 *TCS*. What was your buy price per share (in ₹)?",
+                intent="portfolio_update",
+            )
+        )
+
+        # Simulate the intent model failing to use history and returning "question" on "3950".
+        client = _make_mock_client(
+            '{"intent": "question", "action": null, "tradingsymbol": null, '
+            '"quantity": null, "price": null}'
+        )
+        analyst = GeminiAnalyst(client=client, settings=_test_settings())
+
+        turn2 = await analyst.handle_inbound_message(user, "3950", repo)
+
+        assert turn2.intent == "portfolio_update"
+        assert turn2.reply_text == "Updated *TCS*: 12 shares @ ₹3,825.00 avg."
+        assert client.aio.models.generate_content.await_count == 1  # Never fell through to Q&A.
+        holdings = repo.get_user_holdings(user.id)
+        assert holdings[0].quantity == Decimal("12.0000")
+        assert holdings[0].average_price == Decimal("3825.0000")
+
+    @pytest.mark.asyncio
+    async def test_portfolio_qa_never_writes_to_repository_and_enforces_guardrail(self) -> None:
+        user = _make_user(preferred_lang="en")
+        db_client = _LocalSupabaseClient()
+        db_client.tables["holdings"].append(
+            {
+                "id": str(uuid4()),
+                "user_id": str(user.id),
+                "tradingsymbol": "TCS",
+                "exchange": "NSE",
+                "isin": None,
+                "sector": "IT",
+                "quantity": "10.0000",
+                "average_price": "3800.0000",
+                "last_known_price": "3800.0000",
+                "source": "zerodha",
+            }
+        )
+        repo = PortfolioRepository(client=db_client)
+
+        client = MagicMock()
+        client.aio = MagicMock()
+        client.aio.models = MagicMock()
+        client.aio.models.generate_content = AsyncMock(
+            side_effect=[
+                SimpleNamespace(
+                    text=(
+                        '{"intent": "question", "action": null, '
+                        '"tradingsymbol": null, "quantity": null, "price": null}'
+                    ),
+                    parsed=None,
+                ),
+                SimpleNamespace(
+                    text=(
+                        "I couldn't record a trade here — please restate it clearly "
+                        '(e.g., "Bought 2 TCS at 3950").'
+                    ),
+                    parsed=None,
+                ),
+            ]
+        )
+        analyst = GeminiAnalyst(client=client, settings=_test_settings())
+
+        with patch.object(repo, "apply_manual_trade", wraps=repo.apply_manual_trade) as spy_trade:
+            result = await analyst.handle_inbound_message(
+                user, "Did my 2 TCS shares at 3950 get added?", repo
+            )
+
+        spy_trade.assert_not_called()
+        assert result.intent == "question"
+        holdings = repo.get_user_holdings(user.id)
+        assert len(holdings) == 1
+        assert holdings[0].quantity == Decimal("10.0000")
+        assert holdings[0].average_price == Decimal("3800.0000")
+
+        qa_call = client.aio.models.generate_content.await_args_list[1]
+        sys_instruction = qa_call.kwargs["config"].system_instruction
+        assert "NO database write access" in sys_instruction
+        assert (
+            "NEVER claim, confirm, or imply that a holding or trade was added, updated"
+            in sys_instruction
+        )

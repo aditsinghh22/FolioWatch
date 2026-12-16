@@ -20,13 +20,27 @@ FALLBACK_PUBLIC_NEWS_TEXT = "No clear stock-specific catalyst found in public ne
 
 INTENT_CLASSIFIER_SYSTEM_PROMPT = (
     "You are an intent classifier for an Indian equity portfolio WhatsApp assistant.\n"
-    "Classify the user's message into exactly one intent:\n"
-    '- "portfolio_update": the user is reporting a completed stock buy or sell trade '
-    '(e.g., "Bought 20 TCS at 3950", "Sold 10 INFY", "Bought 5 RELIANCE").\n'
+    "Classify the user's current message into exactly one intent, using Recent Chat History "
+    "when the user is replying to a pending trade clarification:\n"
+    '- "portfolio_update": the user is reporting a completed stock buy or sell trade OR '
+    "completing a missing field (such as price, quantity, or ticker) for a trade started in "
+    "Recent Chat History.\n"
+    "  * Accept flexible natural phrasings regardless of word order or filler words like "
+    '"more", "extra", "additional", "shares", "@", or "at current rate" — e.g. '
+    '"Bought 20 TCS at 3950", "bought 2 more TCS at 3950", "bought 2 INFY more at 1125", '
+    '"Bought 2 more TCS at current rate", "Sold 10 INFY", "Added 5 RELIANCE @ 2900".\n'
+    '  * If the user says "at current rate", "at CMP", or omits the price, STILL classify as '
+    '"portfolio_update" with price=null (never classify it as "question").\n'
+    "  * Multi-turn resolution: If Recent Chat History shows FolioWatch just asked for a "
+    "missing trade field (e.g., buy price per share) and the Current Message supplies it "
+    '(e.g., Turn 1: "Bought 2 more TCS at current rate" -> Bot asks for buy price -> '
+    'Turn 2: "3950" or "₹3,950" or "at 3950"), combine the prior turn\'s action, '
+    "tradingsymbol, and quantity with the Current Message's value into a complete "
+    '"portfolio_update".\n'
     "  * Set action to 'buy' or 'sell'.\n"
     "  * Set tradingsymbol to the uppercase NSE ticker symbol (e.g. TCS, RELIANCE, HDFCBANK).\n"
     "  * Set quantity to the numeric share count.\n"
-    "  * Set price to the per-share price in INR if stated, otherwise null.\n"
+    "  * Set price to the numeric per-share price in INR if stated, otherwise null.\n"
     '- "sync": the user explicitly asks to sync or refresh their Zerodha account.\n'
     '- "question": any portfolio query, market/stock question, or general greeting.\n'
     "  * Leave action, tradingsymbol, quantity, and price as null."
@@ -363,7 +377,7 @@ def build_chat_question_prompts(
     news_headlines: list[NewsHeadline] | None = None,
 ) -> tuple[str, str]:
     """Build (system_prompt, user_prompt) for 2-way WhatsApp portfolio Q&A."""
-    system_prompt = _build_system_prompt(
+    base_system_prompt = _build_system_prompt(
         "You are FolioWatch answering an investor's question on WhatsApp about their portfolio "
         "or Indian equities. Use the cached holdings/prices and Recent Public Headlines (India) "
         "provided (or Google Search if enabled) for live company news, filings, or market facts.",
@@ -371,6 +385,15 @@ def build_chat_question_prompts(
         max_words=180,
         include_uncertainty=True,
     )
+    read_only_guardrail = (
+        "5. Read-Only Q&A (No Database Write Access): This Q&A mode is strictly read-only "
+        "and has NO database write access. NEVER claim, confirm, or imply that a holding or "
+        "trade was added, updated, recorded, or deleted. Only treat the cached holdings listed "
+        "in the prompt as current. If the user appears to be reporting a trade or supplying a "
+        "missing trade detail that was not captured, state honestly that you could not record "
+        'it here and ask them to restate it clearly in one message (e.g., "Bought 2 TCS at 3950").'
+    )
+    system_prompt = f"{base_system_prompt}\n{read_only_guardrail}"
 
     recent_history = (chat_history or [])[-6:]
     if recent_history:
@@ -394,6 +417,19 @@ def build_chat_question_prompts(
     return system_prompt, "\n".join(parts)
 
 
-def build_intent_classifier_prompts(text: str) -> tuple[str, str]:
+def build_intent_classifier_prompts(
+    text: str,
+    chat_history: list[ChatMessage] | None = None,
+) -> tuple[str, str]:
     """Build (system_prompt, user_prompt) for structured JSON intent classification."""
-    return INTENT_CLASSIFIER_SYSTEM_PROMPT, f"Message: {text}"
+    recent_history = (chat_history or [])[-6:]
+    if recent_history:
+        history_lines = [
+            f"{'User' if m.direction == 'inbound' else 'FolioWatch'}: {m.body}"
+            for m in recent_history
+        ]
+        history_block = "Recent Chat History (oldest to newest):\n" + "\n".join(history_lines)
+        user_prompt = f"{history_block}\n\nCurrent Message: {text}"
+    else:
+        user_prompt = f"Message: {text}"
+    return INTENT_CLASSIFIER_SYSTEM_PROMPT, user_prompt

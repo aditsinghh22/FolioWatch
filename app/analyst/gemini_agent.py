@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Literal
+from uuid import UUID
 
 from google import genai
 from google.genai import types
@@ -30,6 +32,25 @@ from app.market.news_provider import GoogleNewsRSSProvider, NewsHeadline, NewsPr
 logger = logging.getLogger(__name__)
 
 SYNC_COMMANDS: frozenset[str] = frozenset({"sync", "/sync", "refresh"})
+
+_PENDING_BUY_PROMPT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"Got it — buying (?P<qty>\d+(?:\.\d+)?) \*(?P<symbol>[A-Z0-9._-]+)\*\. "
+        r"What was your buy price per share",
+    ),
+    re.compile(
+        r"Samajh gaya — aapne (?P<qty>\d+(?:\.\d+)?) \*(?P<symbol>[A-Z0-9._-]+)\* "
+        r"buy kiye hain\. Per share buy price",
+    ),
+)
+
+_STANDALONE_PRICE_RE = re.compile(
+    r"^\s*(?:(?:at|@|price(?:\s+(?:is|was))?|rate(?:\s+(?:is|was))?)\s*)?"
+    r"(?:₹|rs\.?|inr)?\s*"
+    r"(?P<price>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"(?:\s*(?:rs\.?|inr|₹|per\s+share|each|only))?\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
 
 
 class InboundIntent(BaseModel):
@@ -60,10 +81,90 @@ def _normalize_symbol(symbol: str | None) -> str | None:
     """Normalize an extracted NSE tradingsymbol by uppercasing and stripping suffixes."""
     if not symbol:
         return None
-    cleaned = symbol.strip().upper()
+    cleaned = symbol.strip().lstrip("$").upper()
     if cleaned.endswith((".NS", ".BO")):
         cleaned = cleaned[:-3]
     return cleaned or None
+
+
+def _is_complete_portfolio_update(parsed: InboundIntent) -> bool:
+    """Return True if `parsed` has all required fields for a manual trade write."""
+    if parsed.intent != "portfolio_update":
+        return False
+    if parsed.action not in ("buy", "sell"):
+        return False
+    if not _normalize_symbol(parsed.tradingsymbol):
+        return False
+    if parsed.quantity is None or parsed.quantity <= 0:
+        return False
+    if parsed.action == "buy" and (parsed.price is None or parsed.price < 0):
+        return False
+    return True
+
+
+def _extract_pending_buy_from_prompt(prompt_text: str) -> tuple[str, float] | None:
+    """Extract `(symbol, quantity)` from FolioWatch's outbound buy-price clarification."""
+    for pattern in _PENDING_BUY_PROMPT_PATTERNS:
+        match = pattern.search(prompt_text)
+        if match:
+            symbol = _normalize_symbol(match.group("symbol"))
+            qty = float(match.group("qty"))
+            if symbol and qty > 0:
+                return symbol, qty
+    return None
+
+
+def _extract_standalone_price(text: str) -> float | None:
+    """Parse a standalone per-share price reply such as '3950', '₹3,950', or 'at 3950'."""
+    match = _STANDALONE_PRICE_RE.match(text)
+    if not match:
+        return None
+    try:
+        price = float(match.group("price").replace(",", ""))
+    except ValueError:
+        return None
+    return price if price > 0 else None
+
+
+def _resolve_pending_trade_from_history(
+    text: str,
+    parsed: InboundIntent,
+    chat_history: list[ChatMessage] | None,
+) -> InboundIntent:
+    """Resolve a bare price reply when the immediately preceding bot message asked for it."""
+    if _is_complete_portfolio_update(parsed) or parsed.intent == "sync" or not chat_history:
+        return parsed
+
+    candidate = chat_history[-1]
+    if (
+        candidate.direction == "inbound"
+        and candidate.body.strip() == text.strip()
+        and len(chat_history) >= 2
+    ):
+        candidate = chat_history[-2]
+    if candidate.direction != "outbound":
+        return parsed
+
+    pending = _extract_pending_buy_from_prompt(candidate.body)
+    if pending is None:
+        return parsed
+
+    price = (
+        parsed.price
+        if parsed.intent == "portfolio_update" and parsed.price is not None and parsed.price > 0
+        else _extract_standalone_price(text)
+    )
+    if price is None:
+        return parsed
+
+    symbol, qty = pending
+    return InboundIntent(
+        intent="portfolio_update",
+        action="buy",
+        tradingsymbol=symbol,
+        quantity=qty,
+        price=price,
+    )
 
 
 def _dedupe_models(models: list[str]) -> list[str]:
@@ -492,12 +593,18 @@ class GeminiAnalyst:
             news_fetcher=lambda: self._fetch_question_news(question, holdings),
         )
 
-    async def classify_inbound_message(self, text: str) -> InboundIntent:
+    async def classify_inbound_message(
+        self,
+        text: str,
+        chat_history: list[ChatMessage] | None = None,
+    ) -> InboundIntent:
         """Classify an inbound message, using zero-LLM fast path for sync keywords."""
         if is_sync_command(text):
             return InboundIntent(intent="sync")
 
-        system_prompt, user_prompt = build_intent_classifier_prompts(text)
+        system_prompt, user_prompt = build_intent_classifier_prompts(
+            text, chat_history=chat_history
+        )
         _, response = await self._call_with_fallback(
             models=self._intent_model_chain(),
             system_prompt=system_prompt,
@@ -519,7 +626,19 @@ class GeminiAnalyst:
         normalized_symbol = _normalize_symbol(result.tradingsymbol)
         if normalized_symbol != result.tradingsymbol:
             result = result.model_copy(update={"tradingsymbol": normalized_symbol})
-        return result
+        return _resolve_pending_trade_from_history(text, result, chat_history)
+
+    async def _fetch_recent_chat_history(
+        self,
+        repo: PortfolioRepository,
+        user_id: UUID,
+        limit: int = 6,
+    ) -> list[ChatMessage]:
+        """Fetch recent chat history safely, tolerating unconfigured test mocks."""
+        raw_history = await asyncio.to_thread(repo.get_recent_chat_history, user_id, limit)
+        if isinstance(raw_history, (list, tuple)):
+            return list(raw_history)
+        return []
 
     async def handle_inbound_message(
         self,
@@ -534,7 +653,8 @@ class GeminiAnalyst:
         if is_sync_command(text):
             return await self._handle_sync_request(user=user, repo=repo, base_url=base_url)
 
-        parsed = await self.classify_inbound_message(text)
+        chat_history = await self._fetch_recent_chat_history(repo, user.id, limit=6)
+        parsed = await self.classify_inbound_message(text, chat_history=chat_history)
         if parsed.intent == "sync":
             return await self._handle_sync_request(
                 user=user,
@@ -558,7 +678,6 @@ class GeminiAnalyst:
                     exc,
                 )
 
-        chat_history = await asyncio.to_thread(repo.get_recent_chat_history, user.id, 6)
         reply = await self.answer_user_question(
             user=user,
             question=text,
@@ -623,7 +742,7 @@ class GeminiAnalyst:
                 parsed_intent=parsed,
             )
 
-        if action == "buy" and parsed.price is None:
+        if action == "buy" and (parsed.price is None or parsed.price < 0):
             if user.preferred_lang == "hinglish":
                 reply = (
                     f"Samajh gaya — aapne {qty:g} *{symbol}* buy kiye hain. "
