@@ -65,6 +65,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             level=logging.INFO,
             format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
         )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     resolved_settings = settings or get_settings()
     application = FastAPI(
